@@ -1,0 +1,3 @@
+/* WindowPinch resource file */
+#define IDI_MAIN 101
+IDI_MAIN ICON "WindowPinch.ico"
