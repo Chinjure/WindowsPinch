@@ -13,7 +13,7 @@ Standalone 5-finger pinch-to-zoom utility for Windows precision touchpads.
 
 WindowPinch enables 5-finger pinch-to-zoom on any Windows window — browsers, file explorers, IDEs, image viewers. It runs silently in the system tray and listens for precision touchpad gestures via the Windows Raw Input API.
 
-Extracted from [AltSnap](https://github.com/RamonUnch/AltSnap).
+
 
 ### Features
 
@@ -139,4 +139,4 @@ make CFLAGS="-DDEBUG ..."
 
 Apache License 2.0 — 详见 [LICENSE](LICENSE)。
 
-基于 AltSnap 代码（Copyright 2024 Raymond Gillibert）。
+
