@@ -137,7 +137,7 @@ static struct {
 static struct {
     UCHAR ResizeAll, AutoSnap, CenterFraction, SidesFraction;
     UCHAR SnapThreshold, ZoomFrac, ZoomFracShift, IgnoreMinMaxInfo;
-    UCHAR FivePinchEnable, _pad;
+    UCHAR FivePinchEnable, PinchThreshold;
     USHORT FivePinchSpeed;
     int SnapGap;
 } g_conf;
@@ -614,6 +614,7 @@ static void ProcessFiveFingerFrame(void)
         return;
     }
 
+    int thr = (int)g_conf.PinchThreshold;
     LONG f0_dy = g_pinch.five_y[0] - g_pinch.five_y_step[0];
     LONG others_dy = 0;
     { BYTE k; for (k = 1; k < 5; k++) others_dy += g_pinch.five_y[k] - g_pinch.five_y_step[k]; }
@@ -621,17 +622,17 @@ static void ProcessFiveFingerFrame(void)
 
     short wd = 0, spd = g_pinch.five_speed;
 
-    if (f0_dy < -40 && others_dy > 40) {
+    if (f0_dy < -thr && others_dy > thr) {
         wd = -spd;
         tplog("5F:PINCH f0=%d oth=%d", (DWORD)(int)f0_dy, (DWORD)(int)others_dy, 0,0,0);
     }
-    if (f0_dy > 40 && others_dy < -40) {
+    if (f0_dy > thr && others_dy < -thr) {
         wd = spd;
         tplog("5F:EXPAND f0=%d oth=%d", (DWORD)(int)f0_dy, (DWORD)(int)others_dy, 0,0,0);
     }
-    if (wd == 0 && others_dy > -40 && others_dy < 40) {
-        if (f0_dy < -40) { wd = -spd; tplog("5F:SWIPEUP f0=%d", (DWORD)(int)f0_dy, 0,0,0,0); }
-        else if (f0_dy > 40) { wd = spd; tplog("5F:SWIPEDN f0=%d", (DWORD)(int)f0_dy, 0,0,0,0); }
+    if (wd == 0 && others_dy > -thr && others_dy < thr) {
+        if (f0_dy < -thr) { wd = -spd; tplog("5F:SWIPEUP f0=%d", (DWORD)(int)f0_dy, 0,0,0,0); }
+        else if (f0_dy > thr) { wd = spd; tplog("5F:SWIPEDN f0=%d", (DWORD)(int)f0_dy, 0,0,0,0); }
     }
 
     if (wd != 0) {
@@ -713,7 +714,7 @@ static void ReadConfig(const char *inipath)
 {
     g_conf.FivePinchEnable  = GetPrivateProfileIntA("General", "FivePinchEnable", 1, inipath);
     g_conf.FivePinchSpeed   = (USHORT)GetPrivateProfileIntA("General", "FivePinchSpeed", 240, inipath);
-    g_conf.ZoomFrac         = (UCHAR)GetPrivateProfileIntA("General", "ZoomFrac", 16, inipath);
+    g_conf.ZoomFrac         = (UCHAR)GetPrivateProfileIntA("General", "ZoomFrac", 40, inipath);
     g_conf.ZoomFracShift    = (UCHAR)GetPrivateProfileIntA("General", "ZoomFracShift", 64, inipath);
     g_conf.CenterFraction   = (UCHAR)GetPrivateProfileIntA("General", "CenterFraction", 24, inipath);
     g_conf.SidesFraction    = (UCHAR)GetPrivateProfileIntA("General", "SidesFraction", 255, inipath);
@@ -722,13 +723,16 @@ static void ReadConfig(const char *inipath)
     g_conf.ResizeAll        = (UCHAR)GetPrivateProfileIntA("General", "ResizeAll", 1, inipath);
     g_conf.IgnoreMinMaxInfo = (UCHAR)GetPrivateProfileIntA("General", "IgnoreMinMaxInfo", 0, inipath);
     g_conf.SnapGap          = GetPrivateProfileIntA("General", "SnapGap", 0, inipath);
+    g_conf.PinchThreshold   = (UCHAR)GetPrivateProfileIntA("General", "PinchThreshold", 25, inipath);
 
     if (g_conf.CenterFraction > 100) g_conf.CenterFraction = 24;
     if (g_conf.SidesFraction == 255) g_conf.SidesFraction = g_conf.CenterFraction;
-    if (g_conf.ZoomFrac < 2)  g_conf.ZoomFrac = 16;
+    if (g_conf.ZoomFrac < 2)  g_conf.ZoomFrac = 40;
     if (g_conf.ZoomFracShift < 2) g_conf.ZoomFracShift = 64;
     if (g_conf.FivePinchSpeed < 60)  g_conf.FivePinchSpeed = 60;
     if (g_conf.FivePinchSpeed > 1200) g_conf.FivePinchSpeed = 1200;
+    if (g_conf.PinchThreshold < 10)  g_conf.PinchThreshold = 10;
+    if (g_conf.PinchThreshold > 80)  g_conf.PinchThreshold = 80;
 
     g_pinch.five_enabled = g_conf.FivePinchEnable;
     g_pinch.five_speed   = (short)g_conf.FivePinchSpeed;
