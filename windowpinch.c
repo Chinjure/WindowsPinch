@@ -147,8 +147,15 @@ static UINT  g_wm_taskbar_created = 0;
 static UINT  g_wm_tray = 0;
 static HINSTANCE g_hinst = NULL;
 
-#define ID_TRAY_TOGGLE 1001
-#define ID_TRAY_EXIT   1002
+#define ID_TRAY_TOGGLE   1001
+#define ID_TRAY_EXIT     1002
+#define ID_TRAY_SETTINGS 1003
+
+/* Settings dialog control IDs */
+#define IDD_SETTINGS      102
+#define IDC_ZOOM_FRAC     2001
+#define IDC_ZOOM_FRAC_SFT 2002
+#define IDC_AUTOSTART     2003
 
 #ifdef DEBUG
 static void tplog(const char *fmt, DWORD a, DWORD b, DWORD c, DWORD d, DWORD e)
@@ -681,6 +688,8 @@ static void ShowTrayMenu(HWND hwnd)
     AppendMenuA(menu, MF_STRING | (g_conf.FivePinchEnable ? MF_CHECKED : MF_UNCHECKED),
                 ID_TRAY_TOGGLE, "Pinch Zoom Enabled");
     AppendMenuA(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuA(menu, MF_STRING, ID_TRAY_SETTINGS, "Settings...");
+    AppendMenuA(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuA(menu, MF_STRING, ID_TRAY_EXIT, "Exit");
     SetForegroundWindow(hwnd);
     TrackPopupMenu(menu, TPM_BOTTOMALIGN | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, NULL);
@@ -738,6 +747,122 @@ static void ReadConfig(const char *inipath)
     g_pinch.five_speed   = (short)g_conf.FivePinchSpeed;
 }
 
+/* --- Auto-start helpers (registry) --- */
+
+static int IsAutoStartEnabled(void)
+{
+    HKEY hKey;
+    LONG r;
+    r = RegOpenKeyExA(HKEY_CURRENT_USER,
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+        0, KEY_READ, &hKey);
+    if (r != ERROR_SUCCESS) return 0;
+    r = RegQueryValueExA(hKey, "WindowPinch", NULL, NULL, NULL, NULL);
+    RegCloseKey(hKey);
+    return (r == ERROR_SUCCESS);
+}
+
+static void SetAutoStart(int enable)
+{
+    HKEY hKey;
+    LONG r;
+    char path[MAX_PATH];
+    r = RegOpenKeyExA(HKEY_CURRENT_USER,
+        "Software\\Microsoft\\Windows\\CurrentVersion\\Run",
+        0, KEY_SET_VALUE, &hKey);
+    if (r != ERROR_SUCCESS) return;
+    if (enable) {
+        GetModuleFileNameA(NULL, path, sizeof(path));
+        RegSetValueExA(hKey, "WindowPinch", 0, REG_SZ,
+            (const BYTE*)path, lstrlenA(path) + 1);
+    } else {
+        RegDeleteValueA(hKey, "WindowPinch");
+    }
+    RegCloseKey(hKey);
+}
+
+/* --- Write config to INI --- */
+
+static void WriteConfig(const char *inipath)
+{
+    char buf[16];
+    wsprintfA(buf, "%u", g_conf.FivePinchEnable);
+    WritePrivateProfileStringA("General", "FivePinchEnable", buf, inipath);
+    wsprintfA(buf, "%u", g_conf.FivePinchSpeed);
+    WritePrivateProfileStringA("General", "FivePinchSpeed", buf, inipath);
+    wsprintfA(buf, "%u", g_conf.ZoomFrac);
+    WritePrivateProfileStringA("General", "ZoomFrac", buf, inipath);
+    wsprintfA(buf, "%u", g_conf.ZoomFracShift);
+    WritePrivateProfileStringA("General", "ZoomFracShift", buf, inipath);
+    wsprintfA(buf, "%u", g_conf.CenterFraction);
+    WritePrivateProfileStringA("General", "CenterFraction", buf, inipath);
+    wsprintfA(buf, "%u", g_conf.SidesFraction);
+    WritePrivateProfileStringA("General", "SidesFraction", buf, inipath);
+    wsprintfA(buf, "%u", g_conf.SnapThreshold);
+    WritePrivateProfileStringA("General", "SnapThreshold", buf, inipath);
+    wsprintfA(buf, "%u", g_conf.AutoSnap);
+    WritePrivateProfileStringA("General", "AutoSnap", buf, inipath);
+    wsprintfA(buf, "%u", g_conf.ResizeAll);
+    WritePrivateProfileStringA("General", "ResizeAll", buf, inipath);
+    wsprintfA(buf, "%u", g_conf.IgnoreMinMaxInfo);
+    WritePrivateProfileStringA("General", "IgnoreMinMaxInfo", buf, inipath);
+    wsprintfA(buf, "%d", g_conf.SnapGap);
+    WritePrivateProfileStringA("General", "SnapGap", buf, inipath);
+    wsprintfA(buf, "%u", g_conf.PinchThreshold);
+    WritePrivateProfileStringA("General", "PinchThreshold", buf, inipath);
+}
+
+/* --- Settings Dialog Procedure --- */
+
+static INT_PTR CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
+{
+    switch (msg) {
+    case WM_INITDIALOG: {
+        SetDlgItemInt(hwnd, IDC_ZOOM_FRAC, g_conf.ZoomFrac, FALSE);
+        SetDlgItemInt(hwnd, IDC_ZOOM_FRAC_SFT, g_conf.ZoomFracShift, FALSE);
+        CheckDlgButton(hwnd, IDC_AUTOSTART,
+            IsAutoStartEnabled() ? BST_CHECKED : BST_UNCHECKED);
+        return TRUE;
+    }
+    case WM_COMMAND:
+        switch (LOWORD(wParam)) {
+        case IDOK: { /* Save */
+            BOOL ok;
+            UINT zf, zfs;
+            char inipath[MAX_PATH];
+            zf = GetDlgItemInt(hwnd, IDC_ZOOM_FRAC, &ok, FALSE);
+            if (!ok || zf < 2) zf = 2;
+            if (zf > 200) zf = 200;
+            zfs = GetDlgItemInt(hwnd, IDC_ZOOM_FRAC_SFT, &ok, FALSE);
+            if (!ok || zfs < 2) zfs = 2;
+            if (zfs > 200) zfs = 200;
+            g_conf.ZoomFrac = (UCHAR)zf;
+            g_conf.ZoomFracShift = (UCHAR)zfs;
+            SetAutoStart(
+                IsDlgButtonChecked(hwnd, IDC_AUTOSTART) == BST_CHECKED);
+            GetIniPath(inipath, sizeof(inipath));
+            WriteConfig(inipath);
+            EndDialog(hwnd, IDOK);
+            return TRUE;
+        }
+        case IDCANCEL: /* Cancel */
+            EndDialog(hwnd, IDCANCEL);
+            return TRUE;
+        }
+        return FALSE;
+    case WM_CLOSE:
+        EndDialog(hwnd, IDCANCEL);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void OpenSettings(HWND hwnd_parent)
+{
+    DialogBoxParamA(g_hinst, MAKEINTRESOURCEA(IDD_SETTINGS),
+        hwnd_parent, SettingsDlgProc, 0);
+}
+
 /* ========================================================================
  * SECTION 9: Window Procedure & Entry Point
  * ======================================================================== */
@@ -786,8 +911,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
         return 0;
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
-        case ID_TRAY_TOGGLE: TogglePinch(); break;
-        case ID_TRAY_EXIT:   DestroyWindow(hwnd); break;
+        case ID_TRAY_TOGGLE:   TogglePinch(); break;
+        case ID_TRAY_SETTINGS: OpenSettings(hwnd); break;
+        case ID_TRAY_EXIT:     DestroyWindow(hwnd); break;
         }
         return 0;
     }

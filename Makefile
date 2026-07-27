@@ -1,7 +1,7 @@
 CC = x86_64-w64-mingw32-gcc
 WR = windres
 CFLAGS = -nostdlib -Os -m64 -march=x86-64 -mtune=generic \
-         -lmsvcrt -lkernel32 -luser32 -lgdi32 -lcomctl32 -lshell32 \
+         -lmsvcrt -lkernel32 -luser32 -lgdi32 -lcomctl32 -lshell32 -ladvapi32 \
          -fgcse-sm -fgcse-las -fno-plt \
          -Wl,-dynamicbase,-nxcompat,--no-seh,--relax \
          -D__USE_MINGW_ANSI_STDIO=0 -fshort-enums \

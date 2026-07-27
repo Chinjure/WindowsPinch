@@ -1,3 +1,25 @@
-/* WindowPinch resource file */
+#include <windows.h>
+
 #define IDI_MAIN 101
 IDI_MAIN ICON "WindowPinch.ico"
+
+#define IDD_SETTINGS 102
+#define IDC_ZOOM_FRAC     2001
+#define IDC_ZOOM_FRAC_SFT 2002
+#define IDC_AUTOSTART     2003
+
+IDD_SETTINGS DIALOGEX 0, 0, 240, 130
+STYLE DS_MODALFRAME | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU
+CAPTION "WindowPinch Settings"
+FONT 9, "Segoe UI"
+BEGIN
+    LTEXT           "Zoom Step:", -1, 14, 14, 100, 12
+    EDITTEXT        IDC_ZOOM_FRAC, 120, 12, 50, 14, ES_NUMBER | WS_BORDER | WS_TABSTOP
+    LTEXT           "(2-200, higher = finer steps)", -1, 14, 28, 160, 10
+    LTEXT           "Zoom Step (Shift):", -1, 14, 50, 100, 12
+    EDITTEXT        IDC_ZOOM_FRAC_SFT, 120, 48, 50, 14, ES_NUMBER | WS_BORDER | WS_TABSTOP
+    LTEXT           "(2-200, higher = finer steps)", -1, 14, 64, 160, 10
+    AUTOCHECKBOX    "Start with Windows", IDC_AUTOSTART, 14, 86, 130, 14
+    DEFPUSHBUTTON   "Save", IDOK, 100, 110, 60, 16
+    PUSHBUTTON      "Cancel", IDCANCEL, 168, 110, 60, 16
+END
