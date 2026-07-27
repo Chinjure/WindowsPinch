@@ -129,7 +129,7 @@ static struct {
     POINT init_pt;
     HWND  init_hwnd;
     LONG  five_x[5], five_y[5], five_y_start[5], five_y_step[5];
-    UCHAR five_count, five_baseline, five_enabled;
+    UCHAR five_count, five_prev_count, five_baseline, five_enabled;
     short five_speed;
     DWORD five_suppress_until;
 } g_pinch;
@@ -272,27 +272,25 @@ static void ParseTouchpadHIDReport(const BYTE *raw_data, DWORD size, HANDLE hDev
             LONG contactCount = 0;
             val = 0;
             _HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_DIGITIZER, 0,
-                HID_USAGE_DIGITIZER_CONTACTCOUNT, &val,
-                (PHIDP_PREPARSED_DATA)_hid_preparsed_buf,
+                HID_USAGE_DIGITIZER_CONTACTCOUNT, &val, ppd,
                 (PCHAR)raw_data, size);
-            contactCount = (LONG)val;
-            if (contactCount > 0 && contactCount <= 5) {
+            if (val > 0 && val <= 5) {
+                contactCount = (LONG)val;
+                use_hid_api = 1;
                 for (i = 0; i < (BYTE)contactCount && found < 5; i++) {
+                    USHORT lc = i + 1;  // link collections 1..N
                     val = 0;
-                    _HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, i,
-                        HID_USAGE_GENERIC_X, &val,
-                        (PHIDP_PREPARSED_DATA)_hid_preparsed_buf,
+                    _HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, lc,
+                        HID_USAGE_GENERIC_X, &val, ppd,
                         (PCHAR)raw_data, size);
                     all_x[found] = (LONG)val;
                     val = 0;
-                    _HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, i,
-                        HID_USAGE_GENERIC_Y, &val,
-                        (PHIDP_PREPARSED_DATA)_hid_preparsed_buf,
+                    _HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_GENERIC, lc,
+                        HID_USAGE_GENERIC_Y, &val, ppd,
                         (PCHAR)raw_data, size);
                     all_y[found] = (LONG)val;
                     found++;
                 }
-                use_hid_api = 1;
             }
         }
     }
@@ -506,6 +504,18 @@ static int ActionZoom(HWND hwnd, short delta, short center)
         || (CT && (g_state.resize.x == RZ_XCENTER || g_state.resize.y == RZ_YCENTER)))
         T = 1;
 
+    /* Scale step size proportionally to |delta| for fine-grained control.
+     * When |delta| == five_speed, effective divisor = div (original behavior).
+     * When |delta| < five_speed, effective divisor > div → smaller, finer steps. */
+    int mag = (delta < 0) ? -delta : delta;
+    if (mag < 1) mag = 1;
+    {
+        int speed_base = (int)g_pinch.five_speed;
+        if (speed_base < 1) speed_base = 240;
+        div = (div * speed_base) / mag;
+        if (div < 2) div = 2;
+    }
+
     rgMMI_t mmi;
     GetMinMaxInfo(hwnd, &mmi.Min, &mmi.Max);
 
@@ -564,13 +574,30 @@ static int ActionZoom(HWND hwnd, short delta, short center)
 static void ProcessFiveFingerFrame(void)
 {
     if (!g_pinch.five_enabled) return;
-    if (g_pinch.five_count != 5) {
+
+    /* Drop baseline when too few fingers */
+    if (g_pinch.five_count < 4) {
         if (g_pinch.five_baseline)
             tplog("5F:reset cnt=%u", (DWORD)g_pinch.five_count, 0,0,0,0);
         g_pinch.five_baseline = 0;
+        g_pinch.five_prev_count = g_pinch.five_count;
         return;
     }
 
+    /* Transition 4→5: thumb just landed — shift saved steps right,
+     * keep old step values for fingers 1-4, set fresh step for thumb. */
+    if (g_pinch.five_prev_count == 4 && g_pinch.five_count == 5
+        && g_pinch.five_baseline) {
+        BYTE k;
+        for (k = 4; k > 0; k--)
+            g_pinch.five_y_step[k] = g_pinch.five_y_step[k - 1];
+        g_pinch.five_y_step[0] = g_pinch.five_y[0];
+        tplog("5F:4to5 step0=%d", (DWORD)(int)g_pinch.five_y_step[0], 0,0,0,0);
+        g_pinch.five_prev_count = 5;
+        return;
+    }
+
+    /* First time we have enough fingers — set baseline */
     if (!g_pinch.five_baseline) {
         BYTE k;
         for (k = 0; k < 5; k++) {
@@ -589,51 +616,82 @@ static void ProcessFiveFingerFrame(void)
             || g_pinch.init_hwnd == GetShellWindow()
             || g_pinch.init_hwnd == GetDesktopWindow()
             || !IsResizable(g_pinch.init_hwnd))
-            { g_pinch.five_baseline = 0; return; }
+            { g_pinch.five_baseline = 0; goto done; }
         {
             TCHAR wclass[32];
             if (GetClassName(g_pinch.init_hwnd, wclass, 32)
                 && (!lstrcmpi(wclass, TEXT("Progman"))
                  || !lstrcmpi(wclass, TEXT("WorkerW"))))
-                { g_pinch.five_baseline = 0; return; }
+                { g_pinch.five_baseline = 0; goto done; }
         }
-        tplog("5F:base y0=%d y4=%d hwnd=%X",
+        tplog("5F:base cnt=%u y0=%d",
+              (DWORD)g_pinch.five_count,
               (DWORD)(int)g_pinch.five_y[0],
-              (DWORD)(int)g_pinch.five_y[4],
-              (DWORD)(LPARAM)g_pinch.init_hwnd, 0, 0);
-        return;
+              (DWORD)(int)(g_pinch.five_count >= 5 ? g_pinch.five_y[4] : 0),
+              0, 0);
+        /* If baseline set with 4 fingers, wait for 5th before processing */
+        if (g_pinch.five_count < 5) goto done;
     }
 
-    LONG f0_dy = g_pinch.five_y[0] - g_pinch.five_y_step[0];
-    LONG others_dy = 0;
-    { BYTE k; for (k = 1; k < 5; k++) others_dy += g_pinch.five_y[k] - g_pinch.five_y_step[k]; }
-    others_dy /= 4;
+    /* Need 5 fingers to process gestures */
+    if (g_pinch.five_count != 5) goto done;
 
-    short wd = 0, spd = g_pinch.five_speed;
+    {
+        LONG f0_dy = g_pinch.five_y[0] - g_pinch.five_y_step[0];
+        LONG others_dy = 0;
+        BYTE k;
+        for (k = 1; k < 5; k++)
+            others_dy += g_pinch.five_y[k] - g_pinch.five_y_step[k];
+        others_dy /= 4;
 
-    if (f0_dy < -40 && others_dy > 40) {
-        wd = -spd;
-        tplog("5F:PINCH f0=%d oth=%d", (DWORD)(int)f0_dy, (DWORD)(int)others_dy, 0,0,0);
-    }
-    if (f0_dy > 40 && others_dy < -40) {
-        wd = spd;
-        tplog("5F:EXPAND f0=%d oth=%d", (DWORD)(int)f0_dy, (DWORD)(int)others_dy, 0,0,0);
-    }
-    if (wd == 0 && others_dy > -40 && others_dy < 40) {
-        if (f0_dy < -40) { wd = -spd; tplog("5F:SWIPEUP f0=%d", (DWORD)(int)f0_dy, 0,0,0,0); }
-        else if (f0_dy > 40) { wd = spd; tplog("5F:SWIPEDN f0=%d", (DWORD)(int)f0_dy, 0,0,0,0); }
-    }
+        short wd = 0, spd = g_pinch.five_speed;
 
-    if (wd != 0) {
-        g_pinch.five_suppress_until = GetTickCount() + 1000;
-        { BYTE k; for (k = 0; k < 5; k++) g_pinch.five_y_step[k] = g_pinch.five_y[k]; }
-        if (g_pinch.init_hwnd && IsWindow(g_pinch.init_hwnd)
-            && IsResizable(g_pinch.init_hwnd)) {
+        /* Gesture detection: two modes, both proportional to finger speed.
+         *
+         * Mode 1 — Swipe: only thumb (finger 0) moves, other four stay still.
+         *   Thumb UP   (f0_dy < 0) → shrink (-wd)
+         *   Thumb DOWN (f0_dy > 0) → expand (+wd)
+         *   Speed = |f0_dy| — small thumb moves give fine control.
+         *
+         * Mode 2 — Pinch: thumb and other fingers move in opposite directions.
+         *   Thumb UP + others DOWN → shrink (-wd)
+         *   Thumb DOWN + others UP → expand (+wd)
+         *   Speed = |f0_dy - others_dy|. */
+        {
+            LONG abs_f0   = (f0_dy < 0) ? -f0_dy : f0_dy;
+            LONG abs_oth  = (others_dy < 0) ? -others_dy : others_dy;
+            LONG pinch_dy = f0_dy - others_dy;   /* + = expand, - = pinch */
+            LONG abs_pinch = (pinch_dy < 0) ? -pinch_dy : pinch_dy;
+
+            if (abs_f0 > 8 && abs_oth < 4) {
+                /* Mode 1: Swipe — only thumb moves */
+                wd = (short)(f0_dy * spd / 40);
+                if (wd == 0) wd = (f0_dy < 0) ? -1 : 1;
+                tplog("5F:SWIPE f0=%d wd=%d", (DWORD)(int)f0_dy, (DWORD)(int)wd, 0,0,0);
+            } else if (abs_pinch > 8 && abs_oth >= 4) {
+                /* Mode 2: Pinch — thumb and others oppose */
+                wd = (short)(pinch_dy * spd / 40);
+                if (wd == 0) wd = (pinch_dy < 0) ? -1 : 1;
+                tplog("5F:PINCH f0=%d oth=%d dy=%d wd=%d",
+                      (DWORD)(int)f0_dy, (DWORD)(int)others_dy,
+                      (DWORD)(int)pinch_dy, (DWORD)(int)wd, 0);
+            }
+        }
+
+        if (wd != 0) {
+            g_pinch.five_suppress_until = GetTickCount() + 1000;
+            for (k = 0; k < 5; k++) g_pinch.five_y_step[k] = g_pinch.five_y[k];
+            if (!g_pinch.init_hwnd || !IsWindow(g_pinch.init_hwnd)
+                || !IsResizable(g_pinch.init_hwnd))
+                { g_pinch.five_baseline = 0; goto done; }
             g_state.hwnd   = g_pinch.init_hwnd;
             g_state.prevpt = g_pinch.init_pt;
-        } else { g_pinch.five_baseline = 0; return; }
-        ActionZoom(g_state.hwnd, wd, 0);
+            ActionZoom(g_state.hwnd, wd, 0);
+        }
     }
+
+done:
+    g_pinch.five_prev_count = g_pinch.five_count;
 }
 
 /* ========================================================================
