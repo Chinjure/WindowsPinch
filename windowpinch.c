@@ -143,9 +143,10 @@ static struct {
 } g_conf;
 
 static HWND  g_hwnd = NULL;
+static HINSTANCE g_hinst = NULL;
+static HHOOK g_keyhook = NULL;
 static UINT  g_wm_taskbar_created = 0;
 static UINT  g_wm_tray = 0;
-static HINSTANCE g_hinst = NULL;
 
 #define ID_TRAY_TOGGLE   1001
 #define ID_TRAY_EXIT     1002
@@ -867,6 +868,26 @@ static void OpenSettings(HWND hwnd_parent)
  * SECTION 9: Window Procedure & Entry Point
  * ======================================================================== */
 
+/* Low-level keyboard hook: block injected / Win keys during pinch suppression.
+ * Identical to AltSnap's suppression in hooks.c:2890-2902. */
+static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam)
+{
+    if (nCode != HC_ACTION)
+        return CallNextHookEx(NULL, nCode, wParam, lParam);
+
+    if (g_pinch.five_suppress_until) {
+        if ((int)(GetTickCount() - g_pinch.five_suppress_until) < 0) {
+            KBDLLHOOKSTRUCT *kbh = (KBDLLHOOKSTRUCT*)lParam;
+            if ((kbh->flags & LLKHF_INJECTED)
+                || kbh->vkCode == VK_LWIN || kbh->vkCode == VK_RWIN)
+                return 1;  /* block injected + Win key events */
+        } else {
+            g_pinch.five_suppress_until = 0;
+        }
+    }
+    return CallNextHookEx(NULL, nCode, wParam, lParam);
+}
+
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
     /* Handle WM_INPUT before the switch */
@@ -882,6 +903,8 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                     if (raw->header.dwType == RIM_TYPEHID) {
                         ParseTouchpadHIDReport(raw->data.hid.bRawData,
                             raw->data.hid.dwSizeHid, raw->header.hDevice);
+                        if (g_pinch.five_count >= 5)
+                            g_pinch.five_suppress_until = GetTickCount() + 1000;
                         ProcessFiveFingerFrame();
                     }
                 }
@@ -946,11 +969,17 @@ void WINAPI unfuckWinMain(void)
     if (!g_hwnd) return;
 
     InitTray(g_hwnd);
+
+    /* Install keyboard hook to block system gestures during 5-finger pinch */
+    g_keyhook = SetWindowsHookExA(WH_KEYBOARD_LL, LowLevelKeyboardProc,
+                                  hInstance, 0);
+
     if (g_conf.FivePinchEnable) EnableTouchpadRawInput(1);
 
     while (GetMessage(&msg, NULL, 0, 0))
         DispatchMessage(&msg);
 
+    if (g_keyhook) { UnhookWindowsHookEx(g_keyhook); g_keyhook = NULL; }
     EnableTouchpadRawInput(0);
 }
 
