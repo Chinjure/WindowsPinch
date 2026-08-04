@@ -163,6 +163,8 @@ static UCHAR  g_rc_valid;
 #define ID_TRAY_TOGGLE   1001
 #define ID_TRAY_EXIT     1002
 #define ID_TRAY_SETTINGS 1003
+#define ID_UNHOOK_TIMER  0x5100   /* one-shot: remove the keyboard hook */
+#define SUPPRESS_MS      1000     /* suppression window after a 5-finger frame */
 
 /* Settings dialog control IDs */
 #define IDD_SETTINGS      102
@@ -523,7 +525,15 @@ static int ActionZoom(HWND hwnd, short delta, short center)
             g_rc_tick = now;
         }
     }
-    if (IsZoomed(hwnd)) RestoreToMonitorSize(hwnd, &rc);
+    if (IsZoomed(hwnd)) {
+        RestoreToMonitorSize(hwnd, &rc);
+        /* Remember the maximized (work-area) size as this gesture's zoom
+         * cap: GetMinMaxInfo's max track size is the whole screen, so
+         * without the cap, zooming back out overshoots the maximized
+         * rect and no longer aligns with the screen. */
+        g_state.mmi.Max.x = rc.right - rc.left;
+        g_state.mmi.Max.y = rc.bottom - rc.top;
+    }
     SetEdgeAndOffset(&rc, g_state.prevpt);
     orc = rc;
 
@@ -552,6 +562,10 @@ static int ActionZoom(HWND hwnd, short delta, short center)
 
     rgMMI_t mmi;
     GetMinMaxInfo(hwnd, &mmi.Min, &mmi.Max);
+    /* Cap the max track size at the per-gesture cap set on maximize
+     * restore (see above); 0 = no cap (ordinary windows). */
+    if (g_state.mmi.Max.x && mmi.Max.x > g_state.mmi.Max.x) mmi.Max.x = g_state.mmi.Max.x;
+    if (g_state.mmi.Max.y && mmi.Max.y > g_state.mmi.Max.y) mmi.Max.y = g_state.mmi.Max.y;
 
     /* X-axis */
     if (g_state.resize.x == RZ_LEFT) {
@@ -561,8 +575,10 @@ static int ActionZoom(HWND hwnd, short delta, short center)
         left  = max(T, (rc.right - rc.left) / div);
         g_state.resize.x = RZ_LEFT;
     } else if (g_state.resize.x == RZ_XCENTER && CT) {
-        left  = max(T, (g_state.prevpt.x - rc.left) / div);
-        right = max(T, (rc.right - g_state.prevpt.x) / div);
+        /* Pointer in the middle zone: zoom around the window's current
+         * center, not the pointer position. Equal steps keep the center
+         * fixed regardless of where in the zone the pointer sits. */
+        left = right = max(T, (rc.right - rc.left) / (2 * div));
     }
 
     /* Y-axis */
@@ -573,8 +589,7 @@ static int ActionZoom(HWND hwnd, short delta, short center)
         top    = max(T, (rc.bottom - rc.top) / div);
         g_state.resize.y = RZ_TOP;
     } else if (g_state.resize.y == RZ_YCENTER && CT) {
-        top    = max(T, (g_state.prevpt.y - rc.top) / div);
-        bottom = max(T, (rc.bottom - g_state.prevpt.y) / div);
+        top = bottom = max(T, (rc.bottom - rc.top) / (2 * div));
     }
 
     /* Apply zoom */
@@ -609,6 +624,35 @@ static int ActionZoom(HWND hwnd, short delta, short center)
 }
 
 /* ========================================================================
+ * SECTION 5d: Keyboard Hook Lifecycle
+ * ======================================================================== */
+
+static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam);
+
+/* The low-level keyboard hook blocks injected system-gesture keys
+ * (Alt+F4, Win+Up, ...) while a pinch is active. It is global: every key
+ * press on the system delivers a message to this process, so mount it
+ * only while a pinch is actually in progress and remove it once the
+ * suppression period has ended. */
+static void EnsureKeyboardHook(void)
+{
+    if (g_keyhook) return;
+    g_keyhook = SetWindowsHookExA(WH_KEYBOARD_LL, LowLevelKeyboardProc,
+                                  g_hinst, 0);
+    if (g_keyhook)
+        KillTimer(g_hwnd, ID_UNHOOK_TIMER);   /* cancel a pending unhook */
+}
+
+static void UnhookKeyboard(void)
+{
+    KillTimer(g_hwnd, ID_UNHOOK_TIMER);
+    if (g_keyhook) {
+        UnhookWindowsHookEx(g_keyhook);
+        g_keyhook = NULL;
+    }
+}
+
+/* ========================================================================
  * SECTION 6: Five-Finger Gesture Processing
  * ======================================================================== */
 
@@ -619,17 +663,26 @@ static void ProcessFiveFingerFrame(void)
         if (g_pinch.five_baseline)
             tplog("5F:reset cnt=%u", (DWORD)g_pinch.five_count, 0,0,0,0);
         g_pinch.five_baseline = 0;
+        g_state.mmi.Max.x = 0;   /* clear per-gesture zoom cap */
+        g_state.mmi.Max.y = 0;
+        /* Delay the unhook so injected gesture keys stay blocked for the
+         * full suppression period; re-set on every frame, so the timer
+         * restarts from the last finger contact. */
+        if (g_keyhook)
+            SetTimer(g_hwnd, ID_UNHOOK_TIMER, SUPPRESS_MS + 100, NULL);
         return;
     }
 
     if (!g_pinch.five_baseline) {
+        g_state.mmi.Max.x = 0;   /* clear per-gesture zoom cap */
+        g_state.mmi.Max.y = 0;
         BYTE k;
         for (k = 0; k < 5; k++) {
             g_pinch.five_y_start[k] = g_pinch.five_y[k];
             g_pinch.five_y_step[k]  = g_pinch.five_y[k];
         }
         g_pinch.five_baseline = 1;
-        g_pinch.five_suppress_until = GetTickCount() + 1000;
+        g_pinch.five_suppress_until = GetTickCount() + SUPPRESS_MS;
 
         GetCursorPos(&g_pinch.init_pt);
         {
@@ -652,6 +705,10 @@ static void ProcessFiveFingerFrame(void)
               (DWORD)(int)g_pinch.five_y[0],
               (DWORD)(int)g_pinch.five_y[4],
               (DWORD)(LPARAM)g_pinch.init_hwnd, 0, 0);
+        /* Gesture confirmed: mount the keyboard hook now, so injected
+         * system-gesture keys (Alt+F4, Win+Up, ...) get blocked before
+         * the pinch movement starts. */
+        EnsureKeyboardHook();
         return;
     }
 
@@ -677,7 +734,7 @@ static void ProcessFiveFingerFrame(void)
     }
 
     if (wd != 0) {
-        g_pinch.five_suppress_until = GetTickCount() + 1000;
+        g_pinch.five_suppress_until = GetTickCount() + SUPPRESS_MS;
         { BYTE k; for (k = 0; k < 5; k++) g_pinch.five_y_step[k] = g_pinch.five_y[k]; }
         if (g_pinch.init_hwnd && IsWindow(g_pinch.init_hwnd)
             && IsResizable(g_pinch.init_hwnd)) {
@@ -745,6 +802,7 @@ static void RemoveTray(void) { Shell_NotifyIconA(NIM_DELETE, &g_nid); }
 static void TogglePinch(void)
 {
     g_conf.FivePinchEnable = !g_conf.FivePinchEnable;
+    if (!g_conf.FivePinchEnable) UnhookKeyboard();
     EnableTouchpadRawInput(g_conf.FivePinchEnable != 0);
     UpdateTrayIcon();
 }
@@ -911,8 +969,9 @@ static void OpenSettings(HWND hwnd_parent)
  * SECTION 9: Window Procedure & Entry Point
  * ======================================================================== */
 
-/* Low-level keyboard hook: block injected / Win keys during pinch suppression.
- * Identical to AltSnap's suppression in hooks.c:2890-2902. */
+/* Low-level keyboard hook: block injected / Win keys during pinch
+ * suppression. Identical to AltSnap's suppression in hooks.c:2890-2902.
+ * Mounted only while a pinch is active (see EnsureKeyboardHook). */
 static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam)
 {
     if (nCode != HC_ACTION)
@@ -926,6 +985,9 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lP
                 return 1;  /* block injected + Win key events */
         } else {
             g_pinch.five_suppress_until = 0;
+            /* Suppression expired: drop the hook too (fallback in case
+             * the delayed unhook timer never fired). */
+            UnhookKeyboard();
         }
     }
     return CallNextHookEx(NULL, nCode, wParam, lParam);
@@ -947,7 +1009,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                         ParseTouchpadHIDReport(raw->data.hid.bRawData,
                             raw->data.hid.dwSizeHid, raw->header.hDevice);
                         if (g_pinch.five_count >= 5)
-                            g_pinch.five_suppress_until = GetTickCount() + 1000;
+                            g_pinch.five_suppress_until = GetTickCount() + SUPPRESS_MS;
                         /* Backlog detection: if more WM_INPUTs are already
                          * queued (a slow target window is still busy inside
                          * our SetWindowPos), let ProcessFiveFingerFrame skip
@@ -982,6 +1044,12 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     }
 
     switch (msg) {
+    case WM_TIMER:
+        if ((UINT_PTR)wParam == ID_UNHOOK_TIMER) {
+            UnhookKeyboard();
+            return 0;
+        }
+        break;
     case WM_DESTROY:
         RemoveTray();
         PostQuitMessage(0);
@@ -1037,16 +1105,14 @@ void WINAPI unfuckWinMain(void)
 
     InitTray(g_hwnd);
 
-    /* Install keyboard hook to block system gestures during 5-finger pinch */
-    g_keyhook = SetWindowsHookExA(WH_KEYBOARD_LL, LowLevelKeyboardProc,
-                                  hInstance, 0);
-
+    /* The keyboard hook is mounted on demand while a pinch is active
+     * (see EnsureKeyboardHook), so it never wakes this process when idle. */
     if (g_conf.FivePinchEnable) EnableTouchpadRawInput(1);
 
     while (GetMessage(&msg, NULL, 0, 0))
         DispatchMessage(&msg);
 
-    if (g_keyhook) { UnhookWindowsHookEx(g_keyhook); g_keyhook = NULL; }
+    UnhookKeyboard();
     EnableTouchpadRawInput(0);
 }
 
