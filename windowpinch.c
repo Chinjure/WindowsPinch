@@ -130,6 +130,7 @@ static struct {
     HWND  init_hwnd;
     LONG  five_x[5], five_y[5], five_y_start[5], five_y_step[5];
     UCHAR five_count, five_baseline, five_enabled;
+    UCHAR skip_zoom;        /* WM_INPUT backlogged: parse state, skip resize */
     short five_speed;
     DWORD five_suppress_until;
 } g_pinch;
@@ -148,6 +149,17 @@ static HHOOK g_keyhook = NULL;
 static UINT  g_wm_taskbar_created = 0;
 static UINT  g_wm_tray = 0;
 
+/* Cross-process caches: the target window's WndProc may take 20-50ms per
+ * SetWindowPos; re-querying WM_GETMINMAXINFO / GetWindowRect on every frame
+ * would add another synchronous round-trip per frame on slow windows. */
+static rgMMI_t g_mmi_cache;
+static HWND   g_mmi_hwnd;
+static DWORD  g_mmi_tick;
+static RECT   g_rc_cache;
+static HWND   g_rc_hwnd;
+static DWORD  g_rc_tick;
+static UCHAR  g_rc_valid;
+
 #define ID_TRAY_TOGGLE   1001
 #define ID_TRAY_EXIT     1002
 #define ID_TRAY_SETTINGS 1003
@@ -157,6 +169,12 @@ static UINT  g_wm_tray = 0;
 #define IDC_ZOOM_FRAC     2001
 #define IDC_ZOOM_FRAC_SFT 2002
 #define IDC_AUTOSTART     2003
+
+/* Lifetime of cross-process data caches (GetMinMaxInfo, window rect). The
+ * target window's WndProc may take 20-50ms per SetWindowPos; re-querying
+ * WM_GETMINMAXINFO / GetWindowRect on every frame would add another
+ * synchronous round-trip per frame on slow windows. */
+#define CACHE_MS        500
 
 #ifdef DEBUG
 static void tplog(const char *fmt, DWORD a, DWORD b, DWORD c, DWORD d, DWORD e)
@@ -352,26 +370,17 @@ static int IsResizable(HWND hwnd)
     return (style & WS_THICKFRAME) || g_conf.ResizeAll;
 }
 
-static UINT GetDpiForWindow(HWND hwnd)
-{
-    /* Try shcore.dll (Win8.1+) */
-    HMODULE h = LoadLibraryA("shcore.dll");
-    if (h) {
-        HRESULT (WINAPI *fn)(HMONITOR, int, UINT*, UINT*);
-        fn = (void*)GetProcAddress(h, "GetDpiForMonitor");
-        if (fn) {
-            HMONITOR hm = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            UINT x = 96, y = 96;
-            if (SUCCEEDED(fn(hm, 0, &x, &y))) { FreeLibrary(h); return x; }
-        }
-        FreeLibrary(h);
-    }
-    /* Fallback to system DPI */
-    { HDC dc = GetDC(NULL); int dpi = GetDeviceCaps(dc, LOGPIXELSX); ReleaseDC(NULL, dc); return dpi; }
-}
-
 static void GetMinMaxInfo(HWND hwnd, POINT *Min, POINT *Max)
 {
+    /* Cache per window: SendMessageTimeout(WM_GETMINMAXINFO) blocks up to
+     * 32ms on slow windows (they are busy processing our SetWindowPos), so
+     * querying it every frame doubles the per-frame cost there. */
+    DWORD now = GetTickCount();
+    if (hwnd == g_mmi_hwnd && (int)(now - g_mmi_tick) < CACHE_MS) {
+        *Min = g_mmi_cache.Min;
+        *Max = g_mmi_cache.Max;
+        return;
+    }
     MINMAXINFO mmi;
     mem00(&mmi, sizeof(mmi));
     mmi.ptMinTrackSize.x = GetSystemMetrics(SM_CXMINTRACK);
@@ -387,6 +396,10 @@ static void GetMinMaxInfo(HWND hwnd, POINT *Min, POINT *Max)
         *Min = mmi.ptMinTrackSize;
         *Max = mmi.ptMaxTrackSize;
     }
+    g_mmi_cache.Min = mmi.ptMinTrackSize;
+    g_mmi_cache.Max = mmi.ptMaxTrackSize;
+    g_mmi_hwnd = hwnd;
+    g_mmi_tick = now;
 }
 
 static int CLAMPWL(int w, const rgMMI_t *m) { return CLAMP(m->Min.x, w, m->Max.x); }
@@ -496,7 +509,20 @@ static int ActionZoom(HWND hwnd, short delta, short center)
     if (!IsResizable(hwnd)) return 0;
 
     RECT rc, orc;
-    GetWindowRect(hwnd, &rc);
+    {   /* Cached rect: we own the window's size during a gesture, so keep
+         * our last SetWindowPos result; re-sync with GetWindowRect only
+         * every CACHE_MS (covers the user dragging the window mid-gesture). */
+        DWORD now = GetTickCount();
+        if (g_rc_valid && hwnd == g_rc_hwnd && (int)(now - g_rc_tick) < CACHE_MS)
+            rc = g_rc_cache;
+        else {
+            GetWindowRect(hwnd, &rc);
+            g_rc_cache = rc;
+            g_rc_hwnd = hwnd;
+            g_rc_valid = 1;
+            g_rc_tick = now;
+        }
+    }
     if (IsZoomed(hwnd)) RestoreToMonitorSize(hwnd, &rc);
     SetEdgeAndOffset(&rc, g_state.prevpt);
     orc = rc;
@@ -572,6 +598,13 @@ static int ActionZoom(HWND hwnd, short delta, short center)
     h = CLAMPHL(h, &mmi);
 
     SetWindowPos(hwnd, NULL, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    g_rc_cache.left   = x;
+    g_rc_cache.top    = y;
+    g_rc_cache.right  = x + w;
+    g_rc_cache.bottom = y + h;
+    g_rc_hwnd = hwnd;
+    g_rc_valid = 1;
+    g_rc_tick = GetTickCount();
     return 1;
 }
 
@@ -650,8 +683,18 @@ static void ProcessFiveFingerFrame(void)
             && IsResizable(g_pinch.init_hwnd)) {
             g_state.hwnd   = g_pinch.init_hwnd;
             g_state.prevpt = g_pinch.init_pt;
-        } else { g_pinch.five_baseline = 0; return; }
-        ActionZoom(g_state.hwnd, wd, 0);
+        } else {
+            g_pinch.five_baseline = 0;
+            return;
+        }
+        /* Backlog guard: a slow target window's SetWindowPos blocks longer
+         * than the report period, so WM_INPUT frames pile up in the queue.
+         * Resizing on every backlogged frame is what made the original code
+         * keep resizing long after the gesture ended on slow windows.
+         * When the queue is backed up, parse this frame but skip the
+         * resize — the next WM_INPUT applies the newest state instead. */
+        if (!g_pinch.skip_zoom)
+            ActionZoom(g_state.hwnd, wd, 0);
     }
 }
 
@@ -905,6 +948,17 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                             raw->data.hid.dwSizeHid, raw->header.hDevice);
                         if (g_pinch.five_count >= 5)
                             g_pinch.five_suppress_until = GetTickCount() + 1000;
+                        /* Backlog detection: if more WM_INPUTs are already
+                         * queued (a slow target window is still busy inside
+                         * our SetWindowPos), let ProcessFiveFingerFrame skip
+                         * this frame's resize — the next frame applies the
+                         * newest state. Without this, the queued frames would
+                         * keep resizing after the gesture ends. */
+                        {
+                            MSG m;
+                            g_pinch.skip_zoom = PeekMessageA(&m, NULL, 0, 0,
+                                PM_NOREMOVE) && m.message == WM_INPUT;
+                        }
                         ProcessFiveFingerFrame();
                     }
                 }
@@ -950,6 +1004,19 @@ void WINAPI unfuckWinMain(void)
     WNDCLASSA wc;
     char inipath[MAX_PATH];
     MSG msg;
+
+    /* Per-monitor DPI aware v2 (Win10 1703+); ignore failure on older
+     * systems. Without this, on non-100% displays GetWindowRect returns
+     * virtualized coordinates while SetWindowPos uses physical ones, so
+     * zoom ratios and speeds would be wrong. Must run before any window. */
+    {
+        HMODULE h = LoadLibraryA("user32.dll");
+        BOOL (WINAPI *fn)(HANDLE);
+        if (h) {
+            fn = (void*)GetProcAddress(h, "SetProcessDpiAwarenessContext");
+            if (fn) fn((HANDLE)-4);   /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */
+        }
+    }
 
     GetIniPath(inipath, sizeof(inipath));
     mem00(&g_conf, sizeof(g_conf));

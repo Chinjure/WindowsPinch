@@ -7,13 +7,16 @@ CFLAGS = -nostdlib -Os -m64 -march=x86-64 -mtune=generic \
          -D__USE_MINGW_ANSI_STDIO=0 -fshort-enums \
          -Wall -Wno-unused-function \
          -fno-exceptions -fno-dwarf2-cfi-asm -fno-asynchronous-unwind-tables \
-         -mwindows -eunfuckWinMain
+         -mwindows -eEntryPoint
 
-WindowPinch.exe: windowpinch.c windowpinchr.o
-	$(CC) -o $@ windowpinch.c windowpinchr.o $(CFLAGS)
+WindowPinch.exe: windowpinch.c windowpinchr.o entry.o
+	$(CC) -o $@ windowpinch.c windowpinchr.o entry.o $(CFLAGS)
 
 windowpinchr.o: windowpinch.rc WindowPinch.ico
 	$(WR) windowpinch.rc windowpinchr.o
 
+entry.o: entry.s
+	$(CC) -c -o $@ entry.s
+
 clean:
-	rm -f WindowPinch.exe windowpinchr.o
+	rm -f WindowPinch.exe windowpinchr.o entry.o

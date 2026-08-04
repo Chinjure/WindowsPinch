@@ -4,5 +4,12 @@
 *.obj
 *.res
 
+# MSIX output
+msix/*.msix
+msix/*.cer
+msix/*.pfx
+/*.msix
+/*.p7
+
 # Claude
 CLAUDE.md

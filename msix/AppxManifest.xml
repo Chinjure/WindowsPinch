@@ -1,0 +1,109 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package
+  xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+  xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  xmlns:desktop="http://schemas.microsoft.com/appx/manifest/desktop/windows10"
+  xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+  IgnorableNamespaces="uap rescap desktop desktop4">
+
+  <!--
+  ============================================================================
+  IDENTITY — Update these values from your Microsoft Partner Center dashboard:
+    - Name:        Your app's reserved name (from Partner Center)
+    - Publisher:   Your Publisher ID (e.g. CN=XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX)
+    - Version:     Major.Minor.Build.Revision (must increment each submission)
+  ============================================================================
+  -->
+  <Identity
+    Name="Chinjure.WindowPinch"
+    Publisher="CN=0E20E3A1-B4BB-46FE-9FE1-C77A54F7DEB8"
+    Version="0.0.0.0"
+    ProcessorArchitecture="x64" />
+
+  <Properties>
+    <DisplayName>WindowPinch</DisplayName>
+    <PublisherDisplayName>Chinjure</PublisherDisplayName>
+    <Logo>Assets\StoreLogo.png</Logo>
+    <Description>Standalone 5-finger pinch-to-zoom utility for Windows precision touchpads. Enables pinch-to-zoom on any window — browsers, file explorers, IDEs, image viewers.</Description>
+  </Properties>
+
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop"
+      MinVersion="10.0.17763.0"
+      MaxVersionTested="10.0.26200.0" />
+  </Dependencies>
+
+  <Resources>
+    <Resource Language="en-us" />
+    <Resource Language="zh-cn" />
+  </Resources>
+
+  <!--
+  ============================================================================
+  CAPABILITIES
+  runFullTrust is required for Desktop Bridge (Win32) apps.
+  The app uses Raw Input API and WH_KEYBOARD_LL — neither requires
+  additional capabilities beyond runFullTrust.
+  ============================================================================
+  -->
+  <Capabilities>
+    <rescap:Capability Name="runFullTrust" />
+  </Capabilities>
+
+  <Applications>
+    <Application
+      Id="WindowPinch"
+      Executable="WindowPinch.exe"
+      EntryPoint="Windows.FullTrustApplication"
+      desktop4:SupportsMultipleInstances="false">
+
+      <uap:VisualElements
+        DisplayName="WindowPinch"
+        Description="5-finger pinch-to-zoom for Windows precision touchpads"
+        Square150x150Logo="Assets\Square150x150Logo.png"
+        Square44x44Logo="Assets\Square44x44Logo.png"
+        BackgroundColor="#202020">
+
+        <!--
+        ============================================================================
+        Default size for the Start Menu tile.
+        For a background/tray app, prefer a small tile.
+        ============================================================================
+        -->
+        <uap:DefaultTile
+          Wide310x150Logo="Assets\Wide310x150Logo.png"
+          Square71x71Logo="Assets\Square71x71Logo.png"
+          Square310x310Logo="Assets\Square310x310Logo.png" />
+
+        <uap:SplashScreen
+          Image="Assets\SplashScreen.png"
+          BackgroundColor="#202020" />
+      </uap:VisualElements>
+
+      <!--
+      ============================================================================
+      DESKTOP EXTENSIONS
+      ============================================================================
+      -->
+      <Extensions>
+        <!-- Declare this as a full-trust Win32 process -->
+        <desktop:Extension Category="windows.fullTrustProcess" Executable="WindowPinch.exe" />
+
+        <!--
+        Register as a startup task so the user can optionally auto-start.
+        This replaces the registry Run key mechanism in the MSIX context
+        (registry writes are virtualized and won't actually auto-start).
+        -->
+        <desktop:Extension Category="windows.startupTask" Executable="WindowPinch.exe" EntryPoint="Windows.FullTrustApplication">
+          <desktop:StartupTask
+            TaskId="WindowPinchStartup"
+            Enabled="false"
+            DisplayName="WindowPinch" />
+        </desktop:Extension>
+      </Extensions>
+
+    </Application>
+  </Applications>
+
+</Package>
