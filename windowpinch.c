@@ -153,7 +153,9 @@ static struct {
     POINT last_pos;         /* last position actually moved to (dedupe) */
     HWND  hwnd;             /* target window (GA_ROOT) */
     DWORD down_until;       /* PRESSED timeout */
+    DWORD lock_enter;       /* tick the grab started (double-click detect) */
     DWORD lock_until;       /* LOCKED timeout */
+    DWORD no_lock_until;    /* back off locking after a double click */
     DWORD stale_until;      /* DRAGGING inactivity fallback */
     UCHAR pending;          /* WM_APP_DRAG_MOVE posted, not yet handled */
     UCHAR need_init;        /* first DRAGGING frame: restore + rect + cancelmode */
@@ -164,6 +166,7 @@ static struct {
     UCHAR SnapThreshold, ZoomFrac, ZoomFracShift, IgnoreMinMaxInfo;
     UCHAR FivePinchEnable, PinchThreshold;
     UCHAR DragLeftCorner, DragThreshold;
+    USHORT DragReleaseDelay;
     USHORT FivePinchSpeed;
     int SnapGap;
 } g_conf;
@@ -198,13 +201,14 @@ static UCHAR  g_rc_valid;
 #define DRAG_PRESS_MS    5000     /* PRESSED timeout: press without up */
 #define DRAG_LOCK_MS     5000     /* LOCKED timeout: no move after click */
 #define DRAG_STALE_MS    10000    /* DRAGGING inactivity fallback */
-#define CONTACT_STALE_MS 800      /* contact-frame expiry: finger lifted */
+/* Finger-lift wait: configurable (DragReleaseDelay, default 800) */
 
 /* Settings dialog control IDs */
 #define IDD_SETTINGS      102
 #define IDC_ZOOM_FRAC     2001
 #define IDC_ZOOM_FRAC_SFT 2002
 #define IDC_AUTOSTART     2003
+#define IDC_DRAG_DELAY    2004
 
 /* Lifetime of cross-process data caches (GetMinMaxInfo, window rect). The
  * target window's WndProc may take 20-50ms per SetWindowPos; re-querying
@@ -697,7 +701,7 @@ static void UnhookKeyboard(void)
  *
  * Finger contact is tracked via the WM_INPUT touchpad frames: contact
  * frames keep flowing while a finger is down and the driver reports a
- * zero-contact frame on lift (CONTACT_STALE_MS covers the expiry of that
+ * zero-contact frame on lift (DragReleaseDelay covers the expiry of that
  * frame). The grab never steals normal input: holding the button and
  * moving (file drags, text selection) abandons the grab in DS_PRESSED.
  * ======================================================================== */
@@ -746,11 +750,11 @@ static void DragTick(void)
         break;
     case DS_LOCKED:
         if ((int)(now - g_drag.lock_until) >= 0) { DragReset(); break; }
-        if ((int)(now - g_pinch.last_contact) >= CONTACT_STALE_MS) DragReset();
+        if ((int)(now - g_pinch.last_contact) >= g_conf.DragReleaseDelay) DragReset();
         break;
     case DS_DRAGGING:
         if ((int)(now - g_drag.stale_until) >= 0) { DragUp(); break; }
-        if ((int)(now - g_pinch.last_contact) >= CONTACT_STALE_MS) DragUp();
+        if ((int)(now - g_pinch.last_contact) >= g_conf.DragReleaseDelay) DragUp();
         break;
     }
 }
@@ -807,18 +811,33 @@ static LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lPara
     MSLLHOOKSTRUCT *ms = (MSLLHOOKSTRUCT*)lParam;
 
     switch (wParam) {
-    case WM_LBUTTONDOWN:
-        if (g_drag.state != DS_IDLE) DragReset();   /* re-press: re-grab */
-        {
+    case WM_LBUTTONDOWN: {
+        DWORD now = GetTickCount();
+        if (g_drag.state != DS_IDLE) {
+            /* A second press right after the grab is a double click, not a
+             * drag intent (the finger stays in contact through both clicks):
+             * drop the grab and back off locking for one double-click time,
+             * so the second release and any following movement stay normal.
+             * Set no_lock_until AFTER DragReset, which mem00s g_drag. */
+            if ((g_drag.state == DS_LOCKED || g_drag.state == DS_DRAGGING)
+                && (int)(now - g_drag.lock_enter) < (int)GetDoubleClickTime()) {
+                DragReset();
+                g_drag.no_lock_until = now + (DWORD)GetDoubleClickTime();
+            } else {
+                DragReset();
+            }
+        }
+        if ((int)(now - g_drag.no_lock_until) >= 0) {
             HWND t = GetAncestor(WindowFromPoint(ms->pt), GA_ROOT);
             if (IsDraggableTarget(t)) {
                 g_drag.state      = DS_PRESSED;
                 g_drag.down_pos   = ms->pt;
                 g_drag.hwnd       = t;
-                g_drag.down_until = GetTickCount() + DRAG_PRESS_MS;
+                g_drag.down_until = now + DRAG_PRESS_MS;
             }
         }
         break;
+    }
 
     case WM_MOUSEMOVE:
         if (g_drag.state == DS_PRESSED) {
@@ -853,7 +872,8 @@ static LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lPara
              * pointer's position inside the window constant. */
             g_drag.state      = DS_LOCKED;
             g_drag.anchor     = ms->pt;
-            g_drag.lock_until = GetTickCount() + DRAG_LOCK_MS;
+            g_drag.lock_enter = GetTickCount();
+            g_drag.lock_until = g_drag.lock_enter + DRAG_LOCK_MS;
             /* Finger-lift detection relies on the periodic timer (the
              * driver may not send a zero-contact frame on lift), so keep
              * it running for the whole grab. */
@@ -1067,6 +1087,7 @@ static void ReadConfig(const char *inipath)
     g_conf.PinchThreshold   = (UCHAR)GetPrivateProfileIntA("General", "PinchThreshold", 25, inipath);
     g_conf.DragLeftCorner   = (UCHAR)GetPrivateProfileIntA("General", "DragLeftCorner", 1, inipath);
     g_conf.DragThreshold    = (UCHAR)GetPrivateProfileIntA("General", "DragThreshold", 10, inipath);
+    g_conf.DragReleaseDelay = GetPrivateProfileIntA("General", "DragReleaseDelay", 800, inipath);
 
     if (g_conf.CenterFraction > 100) g_conf.CenterFraction = 24;
     if (g_conf.SidesFraction == 255) g_conf.SidesFraction = g_conf.CenterFraction;
@@ -1078,6 +1099,8 @@ static void ReadConfig(const char *inipath)
     if (g_conf.PinchThreshold > 80)  g_conf.PinchThreshold = 80;
     if (g_conf.DragThreshold < 1)  g_conf.DragThreshold = 10;
     if (g_conf.DragThreshold > 50) g_conf.DragThreshold = 50;
+    if (g_conf.DragReleaseDelay < 200)    g_conf.DragReleaseDelay = 800;
+    if (g_conf.DragReleaseDelay > 5000)   g_conf.DragReleaseDelay = 5000;
 
     g_pinch.five_enabled = g_conf.FivePinchEnable;
     g_pinch.five_speed   = (short)g_conf.FivePinchSpeed;
@@ -1150,6 +1173,8 @@ static void WriteConfig(const char *inipath)
     WritePrivateProfileStringA("General", "DragLeftCorner", buf, inipath);
     wsprintfA(buf, "%u", g_conf.DragThreshold);
     WritePrivateProfileStringA("General", "DragThreshold", buf, inipath);
+    wsprintfA(buf, "%u", g_conf.DragReleaseDelay);
+    WritePrivateProfileStringA("General", "DragReleaseDelay", buf, inipath);
 }
 
 /* --- Settings Dialog Procedure --- */
@@ -1160,6 +1185,7 @@ static INT_PTR CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
     case WM_INITDIALOG: {
         SetDlgItemInt(hwnd, IDC_ZOOM_FRAC, g_conf.ZoomFrac, FALSE);
         SetDlgItemInt(hwnd, IDC_ZOOM_FRAC_SFT, g_conf.ZoomFracShift, FALSE);
+        SetDlgItemInt(hwnd, IDC_DRAG_DELAY, g_conf.DragReleaseDelay, FALSE);
         CheckDlgButton(hwnd, IDC_AUTOSTART,
             IsAutoStartEnabled() ? BST_CHECKED : BST_UNCHECKED);
         return TRUE;
@@ -1168,7 +1194,7 @@ static INT_PTR CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
         switch (LOWORD(wParam)) {
         case IDOK: { /* Save */
             BOOL ok;
-            UINT zf, zfs;
+            UINT zf, zfs, ddl;
             char inipath[MAX_PATH];
             zf = GetDlgItemInt(hwnd, IDC_ZOOM_FRAC, &ok, FALSE);
             if (!ok || zf < 2) zf = 2;
@@ -1178,6 +1204,10 @@ static INT_PTR CALLBACK SettingsDlgProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             if (zfs > 200) zfs = 200;
             g_conf.ZoomFrac = (UCHAR)zf;
             g_conf.ZoomFracShift = (UCHAR)zfs;
+            ddl = GetDlgItemInt(hwnd, IDC_DRAG_DELAY, &ok, FALSE);
+            if (!ok || ddl < 200) ddl = 800;
+            if (ddl > 5000) ddl = 5000;
+            g_conf.DragReleaseDelay = (USHORT)ddl;
             SetAutoStart(
                 IsDlgButtonChecked(hwnd, IDC_AUTOSTART) == BST_CHECKED);
             GetIniPath(inipath, sizeof(inipath));

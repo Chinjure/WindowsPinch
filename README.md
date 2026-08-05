@@ -54,6 +54,7 @@ Edit `WindowPinch.ini` in the same folder as the exe:
 | `SnapGap` | `0` | Gap from monitor edge when snapping (px) |
 | `DragLeftCorner` | `1` | Press the touchpad button once, keep the finger in contact, then move to drag the window (0=off, 1=on) |
 | `DragThreshold` | `10` | Movement (px) before a press turns into a window drag |
+| `DragReleaseDelay` | `800` | How long after the finger lifts before the window drag is released (ms, 200–5000) |
 
 ### Build from source
 
@@ -125,6 +126,7 @@ WindowPinch 让您在 Windows 上对任意窗口使用五指捏合手势进行�
 | `SnapGap` | `0` | 吸附时与屏幕边缘的间隙（像素） |
 | `DragLeftCorner` | `1` | 按击触摸板左键一次（手指不离开），移动手指拖动窗口（0=关, 1=开） |
 | `DragThreshold` | `10` | 按击后移动多少像素（px）开始拖动窗口 |
+| `DragReleaseDelay` | `800` | 手指离开触摸板后多少毫秒解除窗口拖动（ms，200–5000） |
 
 ### 从源码构建
 
