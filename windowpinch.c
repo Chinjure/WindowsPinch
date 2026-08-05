@@ -90,6 +90,79 @@ typedef struct _HIDP_LINK_COLLECTION_NODE {
 
 typedef enum _HIDP_REPORT_TYPE { HidP_Input_rt, HidP_Output, HidP_Feature } HIDP_REPORT_TYPE;
 
+typedef struct _HIDP_BUTTON_CAPS {
+    USAGE UsagePage;
+    UCHAR ReportID;
+    BOOLEAN IsAlias;
+    USHORT BitField;
+    USHORT LinkCollection;
+    USAGE LinkUsage;
+    USAGE LinkUsagePage;
+    BOOLEAN IsRange;
+    BOOLEAN IsStringRange;
+    BOOLEAN IsDesignatorRange;
+    BOOLEAN IsAbsolute;
+    ULONG Reserved[10];
+    union {
+        struct {
+            USAGE UsageMin, UsageMax;
+            USHORT StringMin, StringMax;
+            USHORT DesignatorMin, DesignatorMax;
+            USHORT DataIndexMin, DataIndexMax;
+        } Range;
+        struct {
+            USAGE Usage, Reserved1;
+            USHORT StringIndex, Reserved2;
+            USHORT DesignatorIndex, Reserved3;
+            USHORT DataIndex, Reserved4;
+        } NotRange;
+    };
+} HIDP_BUTTON_CAPS, *PHIDP_BUTTON_CAPS;
+
+typedef struct _HIDP_VALUE_CAPS {
+    USAGE UsagePage;
+    UCHAR ReportID;
+    BOOLEAN IsAlias;
+    USHORT BitField;
+    USHORT LinkCollection;
+    USAGE LinkUsage;
+    USAGE LinkUsagePage;
+    BOOLEAN IsRange;
+    BOOLEAN IsStringRange;
+    BOOLEAN IsDesignatorRange;
+    BOOLEAN IsAbsolute;
+    BOOLEAN HasNull;
+    UCHAR Reserved;
+    USHORT BitSize;
+    USHORT ReportCount;
+    USHORT Reserved2[5];
+    ULONG UnitsExp;
+    ULONG Units;
+    LONG LogicalMin, LogicalMax;
+    LONG PhysicalMin, PhysicalMax;
+    union {
+        struct {
+            USAGE UsageMin, UsageMax;
+            USHORT StringMin, StringMax;
+            USHORT DesignatorMin, DesignatorMax;
+            USHORT DataIndexMin, DataIndexMax;
+        } Range;
+        struct {
+            USAGE Usage, Reserved1;
+            USHORT StringIndex, Reserved2;
+            USHORT DesignatorIndex, Reserved3;
+            USHORT DataIndex, Reserved4;
+        } NotRange;
+    };
+} HIDP_VALUE_CAPS, *PHIDP_VALUE_CAPS;
+
+/* HIDP_STATUS_SUCCESS = (0<<28)|(0x11<<16)|0 — facility 0x11 (HIDP) */
+#define HIDP_STATUS_SUCCESS ((NTSTATUS)0x00110000)
+
+#ifndef HID_USAGE_DIGITIZER_TIP_PRESSURE
+#define HID_USAGE_DIGITIZER_TIP_PRESSURE 0x30
+#endif
+
 /* Helper macros */
 #define ARR_SZ(a)    (sizeof(a)/sizeof(*(a)))
 #define CLAMP(a,x,b) ((x)<(a)?(a):((x)>(b)?(b):(x)))
@@ -135,6 +208,14 @@ static struct {
     short five_speed;
     DWORD five_suppress_until;
     DWORD last_contact;     /* tick of last frame with >=1 contact (corner drag) */
+    int   phys_btn;         /* Button 1 (physical press): 1/0, -1 unknown */
+    LONG  phys_press;       /* max Tip Pressure this frame, -1 unavailable */
+    LONG  press_max;        /* Tip Pressure logical max, 0 = no field */
+    UCHAR phys_capable;     /* 0=unknown, 1=device reports the press button,
+                               2=no button (pressure / mouse fallback) */
+    UCHAR phys_btn_usage;   /* press button usage: 1 (clickpad) or 2 (ext.) */
+    UCHAR press_capable;    /* 0=unknown, 1=Tip Pressure available, 2=no */
+    UCHAR phys_prev;        /* previous press state (edge detection) */
 } g_pinch;
 
 /* Corner press-and-drag state machine (see SECTION 5e). Written from the
@@ -201,6 +282,9 @@ static UCHAR  g_rc_valid;
 #define DRAG_PRESS_MS    5000     /* PRESSED timeout: press without up */
 #define DRAG_LOCK_MS     5000     /* LOCKED timeout: no move after click */
 #define DRAG_STALE_MS    10000    /* DRAGGING inactivity fallback */
+#define DRAG_VERIFY_MS   250      /* after the click, the finger must stay in
+                                     contact this long, or it was a tap, not a
+                                     physical press, and the grab is dropped */
 /* Finger-lift wait: configurable (DragReleaseDelay, default 800) */
 
 /* Settings dialog control IDs */
@@ -229,8 +313,21 @@ static void tplog(const char *fmt, DWORD a, DWORD b, DWORD c, DWORD d, DWORD e)
         CloseHandle(h);
     }
 }
+static void tplogs(const char *fmt, const char *s)
+{
+    char _b[512]; HANDLE h; DWORD w;
+    wsprintfA(_b, fmt, s);
+    h = CreateFileA("tplog.txt", FILE_APPEND_DATA, FILE_SHARE_READ,
+                    NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        WriteFile(h, _b, lstrlenA(_b), &w, NULL);
+        WriteFile(h, "\r\n", 2, &w, NULL);
+        CloseHandle(h);
+    }
+}
 #else
 #define tplog(f,a,b,c,d,e) ((void)0)
+#define tplogs(f,s) ((void)0)
 #endif
 
 /* ========================================================================
@@ -240,6 +337,9 @@ static void tplog(const char *fmt, DWORD a, DWORD b, DWORD c, DWORD d, DWORD e)
 static NTSTATUS (NTAPI *_HidP_GetCaps)(PHIDP_PREPARSED_DATA, HIDP_CAPS*);
 static NTSTATUS (NTAPI *_HidP_GetLinkCollectionNodes)(HIDP_LINK_COLLECTION_NODE*, PULONG, PHIDP_PREPARSED_DATA);
 static NTSTATUS (NTAPI *_HidP_GetUsageValue)(HIDP_REPORT_TYPE, USAGE, USHORT, USAGE, PULONG, PHIDP_PREPARSED_DATA, PCHAR, ULONG);
+static NTSTATUS (NTAPI *_HidP_GetButtonCaps)(HIDP_REPORT_TYPE, PHIDP_BUTTON_CAPS, PULONG, PHIDP_PREPARSED_DATA);
+static NTSTATUS (NTAPI *_HidP_GetUsages)(HIDP_REPORT_TYPE, USAGE, USHORT, PUSAGE, PULONG, PHIDP_PREPARSED_DATA, PCHAR, ULONG);
+static NTSTATUS (NTAPI *_HidP_GetValueCaps)(HIDP_REPORT_TYPE, PHIDP_VALUE_CAPS, PULONG, PHIDP_PREPARSED_DATA);
 static int _hid_dll_loaded;
 
 static void LoadHidDll(void)
@@ -252,7 +352,11 @@ static void LoadHidDll(void)
     _HidP_GetCaps = (void*)GetProcAddress(h, "HidP_GetCaps");
     _HidP_GetLinkCollectionNodes = (void*)GetProcAddress(h, "HidP_GetLinkCollectionNodes");
     _HidP_GetUsageValue = (void*)GetProcAddress(h, "HidP_GetUsageValue");
-    if (_HidP_GetCaps && _HidP_GetLinkCollectionNodes && _HidP_GetUsageValue)
+    _HidP_GetButtonCaps = (void*)GetProcAddress(h, "HidP_GetButtonCaps");
+    _HidP_GetUsages = (void*)GetProcAddress(h, "HidP_GetUsages");
+    _HidP_GetValueCaps = (void*)GetProcAddress(h, "HidP_GetValueCaps");
+    if (_HidP_GetCaps && _HidP_GetLinkCollectionNodes && _HidP_GetUsageValue
+        && _HidP_GetButtonCaps && _HidP_GetUsages && _HidP_GetValueCaps)
         _hid_dll_loaded = 1;
 }
 
@@ -283,6 +387,99 @@ static PHIDP_PREPARSED_DATA GetHidPreparsedData(HANDLE hDevice)
     _hid_preparsed_size = sz;
     _hid_cached_hDevice = hDevice;
     _HidP_GetCaps((PHIDP_PREPARSED_DATA)_hid_preparsed_buf, &_hid_caps);
+    if (g_pinch.phys_capable == 0) {
+        /* Button 1 (Button page) reports the physical press of a clickpad
+         * or pressure-pad: it is set when activation force is applied and
+         * cleared when force drops below the threshold, independent of the
+         * contacts. Button 2 is the external primary (left) button — some
+         * legacy pads (ELAN) report the click button that way. The presence
+         * of either decides whether the grab is driven by the touchpad
+         * frames (physical press only) or falls back to mouse events
+         * (tap-to-click clicks would otherwise grab windows). */
+        HIDP_BUTTON_CAPS bcap[32];
+        ULONG bc = 32;
+        ULONG k;
+        g_pinch.phys_capable = 2;
+        if (_HidP_GetButtonCaps(HidP_Input, bcap, &bc,
+                (PHIDP_PREPARSED_DATA)_hid_preparsed_buf) == HIDP_STATUS_SUCCESS) {
+            for (k = 0; k < bc; k++) {
+                USAGE umin = bcap[k].IsRange ? bcap[k].Range.UsageMin
+                                             : bcap[k].NotRange.Usage;
+                USAGE umax = bcap[k].IsRange ? bcap[k].Range.UsageMax
+                                             : bcap[k].NotRange.Usage;
+                if (bcap[k].UsagePage == HID_USAGE_PAGE_BUTTON
+                    && umin <= 1 && umax >= 1) {
+                    g_pinch.phys_capable = 1;
+                    g_pinch.phys_btn_usage = 1;
+                    break;
+                }
+            }
+            if (g_pinch.phys_capable != 1) {
+                for (k = 0; k < bc; k++) {
+                    USAGE umin = bcap[k].IsRange ? bcap[k].Range.UsageMin
+                                                 : bcap[k].NotRange.Usage;
+                    USAGE umax = bcap[k].IsRange ? bcap[k].Range.UsageMax
+                                                 : bcap[k].NotRange.Usage;
+                    if (bcap[k].UsagePage == HID_USAGE_PAGE_BUTTON
+                        && umin <= 2 && umax >= 2) {
+                        g_pinch.phys_capable = 1;
+                        g_pinch.phys_btn_usage = 2;
+                        break;
+                    }
+                }
+            }
+            for (k = 0; k < bc && k < 16; k++)
+                tplog("hid: btncap[%u] pg=%u rng=%u min=%u max=%u",
+                    k, bcap[k].UsagePage, bcap[k].IsRange,
+                    bcap[k].IsRange ? bcap[k].Range.UsageMin
+                                    : bcap[k].NotRange.Usage,
+                    bcap[k].IsRange ? bcap[k].Range.UsageMax
+                                    : bcap[k].NotRange.Usage);
+        } else if (bc > 32) {
+            tplog("hid: btncaps overflow=%u", bc, 0, 0, 0, 0);
+        }
+        tplog("hid: btncaps=%u btn=%u usage=%u", bc, g_pinch.phys_capable,
+              g_pinch.phys_btn_usage, 0, 0);
+    }
+    if (g_pinch.press_capable == 0) {
+        /* Tip Pressure (digitizer 0x30, per-contact): the fallback physical
+         * press signal for pads without a Button 1 report. */
+        HIDP_VALUE_CAPS vcap[32];
+        ULONG vc = 32;
+        g_pinch.press_capable = 2;
+        if (_HidP_GetValueCaps(HidP_Input, vcap, &vc,
+                (PHIDP_PREPARSED_DATA)_hid_preparsed_buf) == HIDP_STATUS_SUCCESS) {
+            ULONG k;
+            for (k = 0; k < vc; k++) {
+                if (vcap[k].UsagePage == HID_USAGE_PAGE_DIGITIZER
+                    && vcap[k].IsRange
+                    && vcap[k].Range.UsageMin <= HID_USAGE_DIGITIZER_TIP_PRESSURE
+                    && vcap[k].Range.UsageMax >= HID_USAGE_DIGITIZER_TIP_PRESSURE) {
+                    g_pinch.press_capable = 1;
+                    g_pinch.press_max = vcap[k].LogicalMax;
+                    if (g_pinch.press_max <= 0) g_pinch.press_max = 255;
+                    break;
+                }
+            }
+            for (k = 0; k < vc && k < 24; k++)
+                tplog("hid: valcap[%u] pg=%u min=%u max=%u lmax=%d",
+                    k, vcap[k].UsagePage,
+                    vcap[k].IsRange ? vcap[k].Range.UsageMin
+                                    : vcap[k].NotRange.Usage,
+                    vcap[k].IsRange ? vcap[k].Range.UsageMax
+                                    : vcap[k].NotRange.Usage,
+                    vcap[k].LogicalMax);
+        }
+        tplog("hid: valcaps=%u press=%u max=%d", vc, g_pinch.press_capable,
+              g_pinch.press_max, 0, 0);
+    }
+    {
+        char devname[128];
+        UINT dnlen = sizeof(devname);
+        if (GetRawInputDeviceInfoA(hDevice, RIDI_DEVICENAME, devname, &dnlen)
+            > 0 && devname[0])
+            tplogs("hid: dev=%s", devname);
+    }
     if (_hid_caps.NumberLinkCollectionNodes > 0) {
         _hid_node_count = _hid_caps.NumberLinkCollectionNodes;
         if (_hid_node_count > 16) _hid_node_count = 16;
@@ -343,6 +540,7 @@ static void ParseTouchpadHIDReport(const BYTE *raw_data, DWORD size, HANDLE hDev
             if (val > 0 && val <= 5) {
                 contactCount = (LONG)val;
                 use_hid_api = 1;
+                g_pinch.phys_press = -1;
                 for (i = 0; i < (BYTE)contactCount && found < 5; i++) {
                     USHORT lc = i + 1;  // link collections 1..N
                     val = 0;
@@ -356,6 +554,14 @@ static void ParseTouchpadHIDReport(const BYTE *raw_data, DWORD size, HANDLE hDev
                         (PCHAR)raw_data, size);
                     all_y[found] = (LONG)val;
                     found++;
+                    if (g_pinch.press_capable == 1) {
+                        val = 0;
+                        _HidP_GetUsageValue(HidP_Input, HID_USAGE_PAGE_DIGITIZER, lc,
+                            HID_USAGE_DIGITIZER_TIP_PRESSURE, &val, ppd,
+                            (PCHAR)raw_data, size);
+                        if ((LONG)val > g_pinch.phys_press)
+                            g_pinch.phys_press = (LONG)val;
+                    }
                 }
             }
         }
@@ -383,6 +589,20 @@ static void ParseTouchpadHIDReport(const BYTE *raw_data, DWORD size, HANDLE hDev
                 found++;
             }
         }
+    }
+
+    /* Physical press (Button 1, Button page) — set only when sufficient
+     * activation force is applied, so tap-to-click never sets it. In hybrid
+     * reporting modes the button bytes may be absent from a report of the
+     * same frame; keep the last known state then (NOT_FOUND). */
+    if (use_hid_api && g_pinch.phys_capable == 1) {
+        USAGE btn = g_pinch.phys_btn_usage;
+        ULONG n = 1;
+        if (_HidP_GetUsages(HidP_Input, HID_USAGE_PAGE_BUTTON, 0,
+                            &btn, &n, ppd, (PCHAR)raw_data, size)
+            == HIDP_STATUS_SUCCESS)
+            g_pinch.phys_btn = (n == 1 && btn == g_pinch.phys_btn_usage)
+                               ? 1 : 0;
     }
 
     /* Sort by X */
@@ -750,6 +970,15 @@ static void DragTick(void)
         break;
     case DS_LOCKED:
         if ((int)(now - g_drag.lock_until) >= 0) { DragReset(); break; }
+        if (g_pinch.last_contact
+            && (int)(now - g_drag.lock_enter) < DRAG_VERIFY_MS
+            && (int)(now - g_pinch.last_contact) >= DRAG_VERIFY_MS) {
+            /* Tap-to-click: the finger left right after the click, so this
+             * was a tap, not a physical press. Only a physical press keeps
+             * the finger in contact, so never grab on a tap. */
+            DragReset();
+            break;
+        }
         if ((int)(now - g_pinch.last_contact) >= g_conf.DragReleaseDelay) DragReset();
         break;
     case DS_DRAGGING:
@@ -800,9 +1029,62 @@ static void DragMove(void)
     g_drag.last_pos = g_drag.cur;
 }
 
+/* Physical press-down (Button 1 of a clickpad / pressure-pad, or the
+ * synthetic left-button of a device without one). The grab must only start
+ * from a physical press: taps only produce synthetic events and never grab.
+ * Driven by the touchpad frames when the device reports Button 1, by the
+ * mouse hook otherwise. */
+static void DragButtonDown(POINT pt)
+{
+    DWORD now = GetTickCount();
+    if (g_drag.state != DS_IDLE) {
+        /* A second press right after the grab is a double click, not a
+         * drag intent (the finger stays in contact through both clicks):
+         * drop the grab and back off locking for one double-click time,
+         * so the second release and any following movement stay normal.
+         * Set no_lock_until AFTER DragReset, which mem00s g_drag. */
+        if ((g_drag.state == DS_LOCKED || g_drag.state == DS_DRAGGING)
+            && (int)(now - g_drag.lock_enter) < (int)GetDoubleClickTime()) {
+            DragReset();
+            g_drag.no_lock_until = now + (DWORD)GetDoubleClickTime();
+        } else {
+            DragReset();
+        }
+    }
+    if ((int)(now - g_drag.no_lock_until) >= 0) {
+        HWND t = GetAncestor(WindowFromPoint(pt), GA_ROOT);
+        if (IsDraggableTarget(t)) {
+            g_drag.state      = DS_PRESSED;
+            g_drag.down_pos   = pt;
+            g_drag.hwnd       = t;
+            g_drag.down_until = now + DRAG_PRESS_MS;
+        }
+    }
+}
+
+static void DragButtonUp(POINT pt)
+{
+    if (g_drag.state == DS_PRESSED) {
+        /* Press completed: grab the window. The anchor keeps the
+         * pointer's position inside the window constant. */
+        g_drag.state      = DS_LOCKED;
+        g_drag.anchor     = pt;
+        g_drag.lock_enter = GetTickCount();
+        g_drag.lock_until = g_drag.lock_enter + DRAG_LOCK_MS;
+        /* Finger-lift detection relies on the periodic timer (the
+         * driver may not send a zero-contact frame on lift), so keep
+         * it running for the whole grab. */
+        SetTimer(g_hwnd, ID_DRAG_TIMER, DRAG_TIMER_MS, NULL);
+    }
+    /* DRAGGING: ignore the up — the finger still in contact keeps the
+     * drag alive; lifting the finger ends it via the contact frames. */
+}
+
 /* Low-level mouse hook: observes left-button press/release and movement.
  * Never blocks or swallows events; only light state updates and a
- * PostMessage to the main thread, which performs the actual moves. */
+ * PostMessage to the main thread, which performs the actual moves.
+ * When the device reports Button 1, presses are driven by the touchpad
+ * frames instead and the button branches here are skipped. */
 static LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam)
 {
     if (nCode != HC_ACTION || !g_conf.DragLeftCorner)
@@ -811,33 +1093,9 @@ static LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lPara
     MSLLHOOKSTRUCT *ms = (MSLLHOOKSTRUCT*)lParam;
 
     switch (wParam) {
-    case WM_LBUTTONDOWN: {
-        DWORD now = GetTickCount();
-        if (g_drag.state != DS_IDLE) {
-            /* A second press right after the grab is a double click, not a
-             * drag intent (the finger stays in contact through both clicks):
-             * drop the grab and back off locking for one double-click time,
-             * so the second release and any following movement stay normal.
-             * Set no_lock_until AFTER DragReset, which mem00s g_drag. */
-            if ((g_drag.state == DS_LOCKED || g_drag.state == DS_DRAGGING)
-                && (int)(now - g_drag.lock_enter) < (int)GetDoubleClickTime()) {
-                DragReset();
-                g_drag.no_lock_until = now + (DWORD)GetDoubleClickTime();
-            } else {
-                DragReset();
-            }
-        }
-        if ((int)(now - g_drag.no_lock_until) >= 0) {
-            HWND t = GetAncestor(WindowFromPoint(ms->pt), GA_ROOT);
-            if (IsDraggableTarget(t)) {
-                g_drag.state      = DS_PRESSED;
-                g_drag.down_pos   = ms->pt;
-                g_drag.hwnd       = t;
-                g_drag.down_until = now + DRAG_PRESS_MS;
-            }
-        }
+    case WM_LBUTTONDOWN:
+        if (g_pinch.phys_capable != 1) DragButtonDown(ms->pt);
         break;
-    }
 
     case WM_MOUSEMOVE:
         if (g_drag.state == DS_PRESSED) {
@@ -867,20 +1125,7 @@ static LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lPara
         break;
 
     case WM_LBUTTONUP:
-        if (g_drag.state == DS_PRESSED) {
-            /* Press completed: grab the window. The anchor keeps the
-             * pointer's position inside the window constant. */
-            g_drag.state      = DS_LOCKED;
-            g_drag.anchor     = ms->pt;
-            g_drag.lock_enter = GetTickCount();
-            g_drag.lock_until = g_drag.lock_enter + DRAG_LOCK_MS;
-            /* Finger-lift detection relies on the periodic timer (the
-             * driver may not send a zero-contact frame on lift), so keep
-             * it running for the whole grab. */
-            SetTimer(g_hwnd, ID_DRAG_TIMER, DRAG_TIMER_MS, NULL);
-        }
-        /* DRAGGING: ignore the up — the finger still in contact keeps the
-         * drag alive; lifting the finger ends it via the contact frames. */
+        if (g_pinch.phys_capable != 1) DragButtonUp(ms->pt);
         break;
 
     case WM_RBUTTONDOWN:
@@ -1275,6 +1520,15 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                     &ds, sizeof(RAWINPUTHEADER)) == ds) {
                     RAWINPUT *raw = (RAWINPUT*)buf;
                     if (raw->header.dwType == RIM_TYPEHID) {
+                        {
+                            static HANDLE _log_dev;
+                            if (raw->header.hDevice != _log_dev) {
+                                _log_dev = raw->header.hDevice;
+                                tplog("hid: dev=%08x",
+                                    (DWORD)(ULONG_PTR)raw->header.hDevice,
+                                    0, 0, 0, 0);
+                            }
+                        }
                         ParseTouchpadHIDReport(raw->data.hid.bRawData,
                             raw->data.hid.dwSizeHid, raw->header.hDevice);
                         if (g_pinch.five_count >= 5)
@@ -1286,6 +1540,43 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                             g_pinch.last_contact = GetTickCount();
                         else if (g_drag.state != DS_IDLE)
                             DragUp();   /* finger lifted: release the grab */
+                        /* Physical press drives the grab directly when the
+                         * device reports it: Button 1 if present, otherwise
+                         * Tip Pressure above a quarter of its range. A tap
+                         * never sets either, so a tap never grabs. The
+                         * pointer position at press/release equals the
+                         * contact position (the driver tracks the pointer
+                         * with the contact). */
+                        {
+                            int pressing = -1;
+                            if (g_pinch.phys_capable == 1)
+                                pressing = g_pinch.phys_btn;
+                            else if (g_pinch.press_capable == 1
+                                     && g_pinch.phys_press >= 0)
+                                pressing = (g_pinch.phys_press
+                                            > g_pinch.press_max / 4);
+                            if (pressing >= 0
+                                && pressing != g_pinch.phys_prev) {
+                                g_pinch.phys_prev = (UCHAR)pressing;
+                                POINT pt;
+                                if (GetPhysicalCursorPos(&pt)) {
+                                    tplog("hid: edge=%d btn=%d prs=%d",
+                                        pressing, g_pinch.phys_btn,
+                                        g_pinch.phys_press, 0, 0);
+                                    if (pressing) DragButtonDown(pt);
+                                    else          DragButtonUp(pt);
+                                }
+                            }
+                        }
+                        {
+                            static DWORD _log_tick;
+                            if ((int)(GetTickCount() - _log_tick) > 300) {
+                                _log_tick = GetTickCount();
+                                tplog("hid: cnt=%u btn=%d prs=%d",
+                                    g_pinch.five_count, g_pinch.phys_btn,
+                                    g_pinch.phys_press, 0, 0);
+                            }
+                        }
                         /* Backlog detection: if more WM_INPUTs are already
                          * queued (a slow target window is still busy inside
                          * our SetWindowPos), let ProcessFiveFingerFrame skip
