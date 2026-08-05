@@ -300,36 +300,6 @@ static UCHAR  g_rc_valid;
  * synchronous round-trip per frame on slow windows. */
 #define CACHE_MS        500
 
-#ifdef DEBUG
-static void tplog(const char *fmt, DWORD a, DWORD b, DWORD c, DWORD d, DWORD e)
-{
-    char _b[256]; HANDLE h; DWORD w;
-    wsprintfA(_b, fmt, a, b, c, d, e);
-    h = CreateFileA("tplog.txt", FILE_APPEND_DATA, FILE_SHARE_READ,
-                    NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h != INVALID_HANDLE_VALUE) {
-        WriteFile(h, _b, lstrlenA(_b), &w, NULL);
-        WriteFile(h, "\r\n", 2, &w, NULL);
-        CloseHandle(h);
-    }
-}
-static void tplogs(const char *fmt, const char *s)
-{
-    char _b[512]; HANDLE h; DWORD w;
-    wsprintfA(_b, fmt, s);
-    h = CreateFileA("tplog.txt", FILE_APPEND_DATA, FILE_SHARE_READ,
-                    NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (h != INVALID_HANDLE_VALUE) {
-        WriteFile(h, _b, lstrlenA(_b), &w, NULL);
-        WriteFile(h, "\r\n", 2, &w, NULL);
-        CloseHandle(h);
-    }
-}
-#else
-#define tplog(f,a,b,c,d,e) ((void)0)
-#define tplogs(f,s) ((void)0)
-#endif
-
 /* ========================================================================
  * SECTION 3: HID API Loading (hid.dll)
  * ======================================================================== */
@@ -428,18 +398,7 @@ static PHIDP_PREPARSED_DATA GetHidPreparsedData(HANDLE hDevice)
                     }
                 }
             }
-            for (k = 0; k < bc && k < 16; k++)
-                tplog("hid: btncap[%u] pg=%u rng=%u min=%u max=%u",
-                    k, bcap[k].UsagePage, bcap[k].IsRange,
-                    bcap[k].IsRange ? bcap[k].Range.UsageMin
-                                    : bcap[k].NotRange.Usage,
-                    bcap[k].IsRange ? bcap[k].Range.UsageMax
-                                    : bcap[k].NotRange.Usage);
-        } else if (bc > 32) {
-            tplog("hid: btncaps overflow=%u", bc, 0, 0, 0, 0);
         }
-        tplog("hid: btncaps=%u btn=%u usage=%u", bc, g_pinch.phys_capable,
-              g_pinch.phys_btn_usage, 0, 0);
     }
     if (g_pinch.press_capable == 0) {
         /* Tip Pressure (digitizer 0x30, per-contact): the fallback physical
@@ -461,24 +420,7 @@ static PHIDP_PREPARSED_DATA GetHidPreparsedData(HANDLE hDevice)
                     break;
                 }
             }
-            for (k = 0; k < vc && k < 24; k++)
-                tplog("hid: valcap[%u] pg=%u min=%u max=%u lmax=%d",
-                    k, vcap[k].UsagePage,
-                    vcap[k].IsRange ? vcap[k].Range.UsageMin
-                                    : vcap[k].NotRange.Usage,
-                    vcap[k].IsRange ? vcap[k].Range.UsageMax
-                                    : vcap[k].NotRange.Usage,
-                    vcap[k].LogicalMax);
         }
-        tplog("hid: valcaps=%u press=%u max=%d", vc, g_pinch.press_capable,
-              g_pinch.press_max, 0, 0);
-    }
-    {
-        char devname[128];
-        UINT dnlen = sizeof(devname);
-        if (GetRawInputDeviceInfoA(hDevice, RIDI_DEVICENAME, devname, &dnlen)
-            > 0 && devname[0])
-            tplogs("hid: dev=%s", devname);
     }
     if (_hid_caps.NumberLinkCollectionNodes > 0) {
         _hid_node_count = _hid_caps.NumberLinkCollectionNodes;
@@ -1144,8 +1086,6 @@ static void ProcessFiveFingerFrame(void)
 {
     if (!g_pinch.five_enabled) return;
     if (g_pinch.five_count != 5) {
-        if (g_pinch.five_baseline)
-            tplog("5F:reset cnt=%u", (DWORD)g_pinch.five_count, 0,0,0,0);
         g_pinch.five_baseline = 0;
         g_state.mmi.Max.x = 0;   /* clear per-gesture zoom cap */
         g_state.mmi.Max.y = 0;
@@ -1185,10 +1125,6 @@ static void ProcessFiveFingerFrame(void)
                  || !lstrcmpi(wclass, TEXT("WorkerW"))))
                 { g_pinch.five_baseline = 0; return; }
         }
-        tplog("5F:base y0=%d y4=%d hwnd=%X",
-              (DWORD)(int)g_pinch.five_y[0],
-              (DWORD)(int)g_pinch.five_y[4],
-              (DWORD)(LPARAM)g_pinch.init_hwnd, 0, 0);
         /* Gesture confirmed: mount the keyboard hook now, so injected
          * system-gesture keys (Alt+F4, Win+Up, ...) get blocked before
          * the pinch movement starts. */
@@ -1206,15 +1142,13 @@ static void ProcessFiveFingerFrame(void)
 
     if (f0_dy < -thr && others_dy > thr) {
         wd = -spd;
-        tplog("5F:PINCH f0=%d oth=%d", (DWORD)(int)f0_dy, (DWORD)(int)others_dy, 0,0,0);
     }
     if (f0_dy > thr && others_dy < -thr) {
         wd = spd;
-        tplog("5F:EXPAND f0=%d oth=%d", (DWORD)(int)f0_dy, (DWORD)(int)others_dy, 0,0,0);
     }
     if (wd == 0 && others_dy > -thr && others_dy < thr) {
-        if (f0_dy < -thr) { wd = -spd; tplog("5F:SWIPEUP f0=%d", (DWORD)(int)f0_dy, 0,0,0,0); }
-        else if (f0_dy > thr) { wd = spd; tplog("5F:SWIPEDN f0=%d", (DWORD)(int)f0_dy, 0,0,0,0); }
+        if (f0_dy < -thr) wd = -spd;
+        else if (f0_dy > thr) wd = spd;
     }
 
     if (wd != 0) {
@@ -1520,15 +1454,6 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                     &ds, sizeof(RAWINPUTHEADER)) == ds) {
                     RAWINPUT *raw = (RAWINPUT*)buf;
                     if (raw->header.dwType == RIM_TYPEHID) {
-                        {
-                            static HANDLE _log_dev;
-                            if (raw->header.hDevice != _log_dev) {
-                                _log_dev = raw->header.hDevice;
-                                tplog("hid: dev=%08x",
-                                    (DWORD)(ULONG_PTR)raw->header.hDevice,
-                                    0, 0, 0, 0);
-                            }
-                        }
                         ParseTouchpadHIDReport(raw->data.hid.bRawData,
                             raw->data.hid.dwSizeHid, raw->header.hDevice);
                         if (g_pinch.five_count >= 5)
@@ -1560,21 +1485,9 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                 g_pinch.phys_prev = (UCHAR)pressing;
                                 POINT pt;
                                 if (GetPhysicalCursorPos(&pt)) {
-                                    tplog("hid: edge=%d btn=%d prs=%d",
-                                        pressing, g_pinch.phys_btn,
-                                        g_pinch.phys_press, 0, 0);
                                     if (pressing) DragButtonDown(pt);
                                     else          DragButtonUp(pt);
                                 }
-                            }
-                        }
-                        {
-                            static DWORD _log_tick;
-                            if ((int)(GetTickCount() - _log_tick) > 300) {
-                                _log_tick = GetTickCount();
-                                tplog("hid: cnt=%u btn=%d prs=%d",
-                                    g_pinch.five_count, g_pinch.phys_btn,
-                                    g_pinch.phys_press, 0, 0);
                             }
                         }
                         /* Backlog detection: if more WM_INPUTs are already
