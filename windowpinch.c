@@ -25,6 +25,7 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <stdlib.h>
+#include <limits.h>
 #include <hidusage.h>
 
 /* HID digitizer usage defines (not all SDKs have them) */
@@ -133,12 +134,36 @@ static struct {
     UCHAR skip_zoom;        /* WM_INPUT backlogged: parse state, skip resize */
     short five_speed;
     DWORD five_suppress_until;
+    DWORD last_contact;     /* tick of last frame with >=1 contact (corner drag) */
 } g_pinch;
+
+/* Corner press-and-drag state machine (see SECTION 5e). Written from the
+ * WH_MOUSE_LL callback and the WndProc (WM_INPUT / WM_APP_DRAG_MOVE), all of
+ * which run on the one message-loop thread — low-level hook callbacks are
+ * dispatched from the installing thread's GetMessage — so plain assignments
+ * are race-free. If the hook ever moves to another thread, revisit this. */
+enum dragState { DS_IDLE = 0, DS_PRESSED, DS_LOCKED, DS_DRAGGING };
+
+static struct {
+    UCHAR state;            /* enum dragState */
+    POINT down_pos;         /* press point (screen coords) */
+    POINT anchor;           /* lock anchor = pointer at button-up */
+    POINT win_start;        /* window top-left at drag start (after restore) */
+    POINT cur;              /* newest pointer position */
+    POINT last_pos;         /* last position actually moved to (dedupe) */
+    HWND  hwnd;             /* target window (GA_ROOT) */
+    DWORD down_until;       /* PRESSED timeout */
+    DWORD lock_until;       /* LOCKED timeout */
+    DWORD stale_until;      /* DRAGGING inactivity fallback */
+    UCHAR pending;          /* WM_APP_DRAG_MOVE posted, not yet handled */
+    UCHAR need_init;        /* first DRAGGING frame: restore + rect + cancelmode */
+} g_drag;
 
 static struct {
     UCHAR ResizeAll, AutoSnap, CenterFraction, SidesFraction;
     UCHAR SnapThreshold, ZoomFrac, ZoomFracShift, IgnoreMinMaxInfo;
     UCHAR FivePinchEnable, PinchThreshold;
+    UCHAR DragLeftCorner, DragThreshold;
     USHORT FivePinchSpeed;
     int SnapGap;
 } g_conf;
@@ -146,6 +171,7 @@ static struct {
 static HWND  g_hwnd = NULL;
 static HINSTANCE g_hinst = NULL;
 static HHOOK g_keyhook = NULL;
+static HHOOK g_mousehook = NULL;   /* WH_MOUSE_LL: resident observer for drag */
 static UINT  g_wm_taskbar_created = 0;
 static UINT  g_wm_tray = 0;
 
@@ -163,8 +189,16 @@ static UCHAR  g_rc_valid;
 #define ID_TRAY_TOGGLE   1001
 #define ID_TRAY_EXIT     1002
 #define ID_TRAY_SETTINGS 1003
+#define ID_TRAY_DRAG     1004
+#define WM_APP_DRAG_MOVE (WM_APP + 1)  /* 0x8001: main thread moves window */
 #define ID_UNHOOK_TIMER  0x5100   /* one-shot: remove the keyboard hook */
+#define ID_DRAG_TIMER    0x5101   /* periodic: drive drag timeouts */
 #define SUPPRESS_MS      1000     /* suppression window after a 5-finger frame */
+#define DRAG_TIMER_MS    200      /* drag timeout check period */
+#define DRAG_PRESS_MS    5000     /* PRESSED timeout: press without up */
+#define DRAG_LOCK_MS     5000     /* LOCKED timeout: no move after click */
+#define DRAG_STALE_MS    10000    /* DRAGGING inactivity fallback */
+#define CONTACT_STALE_MS 800      /* contact-frame expiry: finger lifted */
 
 /* Settings dialog control IDs */
 #define IDD_SETTINGS      102
@@ -653,6 +687,191 @@ static void UnhookKeyboard(void)
 }
 
 /* ========================================================================
+ * SECTION 5e: Press-and-Drag (WH_MOUSE_LL observer)
+ *
+ * Interaction: press the physical touchpad button once (down+up while the
+ * finger stays in contact) to "grab" the window under the cursor; while the
+ * finger stays in contact, pointer movement drags the window (the pointer
+ * keeps its position inside the window); lifting the finger releases it.
+ * All mouse events are passed through untouched — this section observes.
+ *
+ * Finger contact is tracked via the WM_INPUT touchpad frames: contact
+ * frames keep flowing while a finger is down and the driver reports a
+ * zero-contact frame on lift (CONTACT_STALE_MS covers the expiry of that
+ * frame). The grab never steals normal input: holding the button and
+ * moving (file drags, text selection) abandons the grab in DS_PRESSED.
+ * ======================================================================== */
+
+static void DragReset(void)
+{
+    KillTimer(g_hwnd, ID_DRAG_TIMER);   /* stop the periodic timeout checks */
+    mem00(&g_drag, sizeof(g_drag));     /* state back to DS_IDLE */
+}
+
+static int IsDraggableTarget(HWND hwnd)
+{
+    TCHAR wclass[32];
+    if (!hwnd || !IsWindow(hwnd) || !IsWindowVisible(hwnd)) return 0;
+    if (hwnd == GetShellWindow() || hwnd == GetDesktopWindow()) return 0;
+    if (GetClassName(hwnd, wclass, 32)
+        && (!lstrcmpi(wclass, TEXT("Progman"))
+         || !lstrcmpi(wclass, TEXT("WorkerW"))
+         || !lstrcmpi(wclass, TEXT("Shell_TrayWnd"))
+         || !lstrcmpi(wclass, TEXT("Shell_SecondaryTrayWnd"))))
+        return 0;
+    return 1;
+}
+
+static void DragUp(void)
+{
+    /* Final alignment to the last pointer position, then release. */
+    if (g_drag.state == DS_DRAGGING && IsWindow(g_drag.hwnd)
+        && !IsIconic(g_drag.hwnd)
+        && (g_drag.cur.x != g_drag.last_pos.x || g_drag.cur.y != g_drag.last_pos.y)) {
+        int x = g_drag.win_start.x + (g_drag.cur.x - g_drag.anchor.x);
+        int y = g_drag.win_start.y + (g_drag.cur.y - g_drag.anchor.y);
+        SetWindowPos(g_drag.hwnd, NULL, x, y, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    DragReset();
+}
+
+/* Timeout checks, called from the WndProc (WM_INPUT frames and drag moves). */
+static void DragTick(void)
+{
+    DWORD now = GetTickCount();
+    switch (g_drag.state) {
+    case DS_PRESSED:
+        if ((int)(now - g_drag.down_until) >= 0) DragReset();
+        break;
+    case DS_LOCKED:
+        if ((int)(now - g_drag.lock_until) >= 0) { DragReset(); break; }
+        if ((int)(now - g_pinch.last_contact) >= CONTACT_STALE_MS) DragReset();
+        break;
+    case DS_DRAGGING:
+        if ((int)(now - g_drag.stale_until) >= 0) { DragUp(); break; }
+        if ((int)(now - g_pinch.last_contact) >= CONTACT_STALE_MS) DragUp();
+        break;
+    }
+}
+
+static void DragMove(void)
+{
+    g_drag.pending = 0;
+    if (g_drag.state != DS_DRAGGING) return;   /* late message after release */
+    DragTick();
+    if (g_drag.state != DS_DRAGGING) return;
+    if (!IsWindow(g_drag.hwnd))            { DragReset(); return; }
+    if (IsIconic(g_drag.hwnd))             { DragReset(); return; }
+    if (g_drag.need_init) {
+        g_drag.need_init = 0;
+        /* Mirror dragging a maximized title bar: restore, then follow. */
+        if (IsZoomed(g_drag.hwnd))
+            ShowWindow(g_drag.hwnd, SW_RESTORE);
+        {
+            RECT rc;
+            if (!GetWindowRect(g_drag.hwnd, &rc)) { DragReset(); return; }
+            g_drag.win_start.x = rc.left;
+            g_drag.win_start.y = rc.top;
+        }
+        {
+            /* Cancel any button-press/capture left by the click, so a
+             * button under the cursor can't fire on the release. */
+            HWND cap = GetCapture();
+            DWORD_PTR ret;
+            SendMessageTimeout(cap ? cap : g_drag.hwnd, WM_CANCELMODE, 0, 0,
+                               SMTO_ABORTIFHUNG, 32, &ret);
+        }
+        g_drag.last_pos.x = g_drag.last_pos.y = INT_MIN;   /* force first move */
+    }
+    if (g_drag.cur.x == g_drag.last_pos.x && g_drag.cur.y == g_drag.last_pos.y)
+        return;                                            /* dedupe */
+    {
+        int x = g_drag.win_start.x + (g_drag.cur.x - g_drag.anchor.x);
+        int y = g_drag.win_start.y + (g_drag.cur.y - g_drag.anchor.y);
+        if (!SetWindowPos(g_drag.hwnd, NULL, x, y, 0, 0,
+                          SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE))
+            { DragReset(); return; }   /* UAC-elevated window, etc. */
+    }
+    g_drag.last_pos = g_drag.cur;
+}
+
+/* Low-level mouse hook: observes left-button press/release and movement.
+ * Never blocks or swallows events; only light state updates and a
+ * PostMessage to the main thread, which performs the actual moves. */
+static LRESULT CALLBACK LowLevelMouseProc(int nCode, WPARAM wParam, LPARAM lParam)
+{
+    if (nCode != HC_ACTION || !g_conf.DragLeftCorner)
+        return CallNextHookEx(NULL, nCode, wParam, lParam);
+
+    MSLLHOOKSTRUCT *ms = (MSLLHOOKSTRUCT*)lParam;
+
+    switch (wParam) {
+    case WM_LBUTTONDOWN:
+        if (g_drag.state != DS_IDLE) DragReset();   /* re-press: re-grab */
+        {
+            HWND t = GetAncestor(WindowFromPoint(ms->pt), GA_ROOT);
+            if (IsDraggableTarget(t)) {
+                g_drag.state      = DS_PRESSED;
+                g_drag.down_pos   = ms->pt;
+                g_drag.hwnd       = t;
+                g_drag.down_until = GetTickCount() + DRAG_PRESS_MS;
+            }
+        }
+        break;
+
+    case WM_MOUSEMOVE:
+        if (g_drag.state == DS_PRESSED) {
+            /* Holding the button and moving = classic drag (files, text
+             * selection, scrollbars): abandon the grab, pass through. */
+            if ((wParam & MK_LBUTTON) == 0
+                || abs(ms->pt.x - g_drag.down_pos.x) > (int)g_conf.DragThreshold
+                || abs(ms->pt.y - g_drag.down_pos.y) > (int)g_conf.DragThreshold)
+                DragReset();
+        } else if (g_drag.state == DS_LOCKED) {
+            if (abs(ms->pt.x - g_drag.anchor.x) > (int)g_conf.DragThreshold
+             || abs(ms->pt.y - g_drag.anchor.y) > (int)g_conf.DragThreshold) {
+                g_drag.state       = DS_DRAGGING;
+                g_drag.need_init   = 1;
+                g_drag.cur         = ms->pt;
+                g_drag.stale_until = GetTickCount() + DRAG_STALE_MS;
+                g_drag.pending     = 1;
+                PostMessage(g_hwnd, WM_APP_DRAG_MOVE, 0, 0);
+            }
+        } else if (g_drag.state == DS_DRAGGING) {
+            g_drag.cur = ms->pt;
+            if (!g_drag.pending) {              /* drop backlogged posts */
+                g_drag.pending = 1;
+                PostMessage(g_hwnd, WM_APP_DRAG_MOVE, 0, 0);
+            }
+        }
+        break;
+
+    case WM_LBUTTONUP:
+        if (g_drag.state == DS_PRESSED) {
+            /* Press completed: grab the window. The anchor keeps the
+             * pointer's position inside the window constant. */
+            g_drag.state      = DS_LOCKED;
+            g_drag.anchor     = ms->pt;
+            g_drag.lock_until = GetTickCount() + DRAG_LOCK_MS;
+            /* Finger-lift detection relies on the periodic timer (the
+             * driver may not send a zero-contact frame on lift), so keep
+             * it running for the whole grab. */
+            SetTimer(g_hwnd, ID_DRAG_TIMER, DRAG_TIMER_MS, NULL);
+        }
+        /* DRAGGING: ignore the up — the finger still in contact keeps the
+         * drag alive; lifting the finger ends it via the contact frames. */
+        break;
+
+    case WM_RBUTTONDOWN:
+        if (g_drag.state == DS_LOCKED || g_drag.state == DS_DRAGGING)
+            DragReset();
+        break;
+    }
+    return CallNextHookEx(NULL, nCode, wParam, lParam);
+}
+
+/* ========================================================================
  * SECTION 6: Five-Finger Gesture Processing
  * ======================================================================== */
 
@@ -788,6 +1007,8 @@ static void ShowTrayMenu(HWND hwnd)
     menu = CreatePopupMenu();
     AppendMenuA(menu, MF_STRING | (g_conf.FivePinchEnable ? MF_CHECKED : MF_UNCHECKED),
                 ID_TRAY_TOGGLE, "Pinch Zoom Enabled");
+    AppendMenuA(menu, MF_STRING | (g_conf.DragLeftCorner ? MF_CHECKED : MF_UNCHECKED),
+                ID_TRAY_DRAG, "Drag Window After Press");
     AppendMenuA(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuA(menu, MF_STRING, ID_TRAY_SETTINGS, "Settings...");
     AppendMenuA(menu, MF_SEPARATOR, 0, NULL);
@@ -803,7 +1024,16 @@ static void TogglePinch(void)
 {
     g_conf.FivePinchEnable = !g_conf.FivePinchEnable;
     if (!g_conf.FivePinchEnable) UnhookKeyboard();
-    EnableTouchpadRawInput(g_conf.FivePinchEnable != 0);
+    /* Raw input must stay on while either feature needs it. */
+    EnableTouchpadRawInput(g_conf.FivePinchEnable || g_conf.DragLeftCorner);
+    UpdateTrayIcon();
+}
+
+static void ToggleDrag(void)
+{
+    g_conf.DragLeftCorner = !g_conf.DragLeftCorner;
+    if (!g_conf.DragLeftCorner) DragReset();
+    EnableTouchpadRawInput(g_conf.FivePinchEnable || g_conf.DragLeftCorner);
     UpdateTrayIcon();
 }
 
@@ -835,6 +1065,8 @@ static void ReadConfig(const char *inipath)
     g_conf.IgnoreMinMaxInfo = (UCHAR)GetPrivateProfileIntA("General", "IgnoreMinMaxInfo", 0, inipath);
     g_conf.SnapGap          = GetPrivateProfileIntA("General", "SnapGap", 0, inipath);
     g_conf.PinchThreshold   = (UCHAR)GetPrivateProfileIntA("General", "PinchThreshold", 25, inipath);
+    g_conf.DragLeftCorner   = (UCHAR)GetPrivateProfileIntA("General", "DragLeftCorner", 1, inipath);
+    g_conf.DragThreshold    = (UCHAR)GetPrivateProfileIntA("General", "DragThreshold", 10, inipath);
 
     if (g_conf.CenterFraction > 100) g_conf.CenterFraction = 24;
     if (g_conf.SidesFraction == 255) g_conf.SidesFraction = g_conf.CenterFraction;
@@ -844,6 +1076,8 @@ static void ReadConfig(const char *inipath)
     if (g_conf.FivePinchSpeed > 1200) g_conf.FivePinchSpeed = 1200;
     if (g_conf.PinchThreshold < 10)  g_conf.PinchThreshold = 10;
     if (g_conf.PinchThreshold > 80)  g_conf.PinchThreshold = 80;
+    if (g_conf.DragThreshold < 1)  g_conf.DragThreshold = 10;
+    if (g_conf.DragThreshold > 50) g_conf.DragThreshold = 50;
 
     g_pinch.five_enabled = g_conf.FivePinchEnable;
     g_pinch.five_speed   = (short)g_conf.FivePinchSpeed;
@@ -912,6 +1146,10 @@ static void WriteConfig(const char *inipath)
     WritePrivateProfileStringA("General", "SnapGap", buf, inipath);
     wsprintfA(buf, "%u", g_conf.PinchThreshold);
     WritePrivateProfileStringA("General", "PinchThreshold", buf, inipath);
+    wsprintfA(buf, "%u", g_conf.DragLeftCorner);
+    WritePrivateProfileStringA("General", "DragLeftCorner", buf, inipath);
+    wsprintfA(buf, "%u", g_conf.DragThreshold);
+    WritePrivateProfileStringA("General", "DragThreshold", buf, inipath);
 }
 
 /* --- Settings Dialog Procedure --- */
@@ -995,9 +1233,10 @@ static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lP
 
 static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam)
 {
-    /* Handle WM_INPUT before the switch */
+    /* Handle WM_INPUT before the switch. Also feeds the press-and-drag
+     * contact tracking (raw input must stay on if either feature is on). */
     if (msg == WM_INPUT) {
-        if (g_pinch.active && g_conf.FivePinchEnable) {
+        if (g_pinch.active && (g_conf.FivePinchEnable || g_conf.DragLeftCorner)) {
             UINT ds = 0;
             if (GetRawInputData((HRAWINPUT)lParam, RID_INPUT, NULL, &ds,
                                sizeof(RAWINPUTHEADER)) == 0 && ds > 0 && ds <= 256) {
@@ -1010,6 +1249,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                             raw->data.hid.dwSizeHid, raw->header.hDevice);
                         if (g_pinch.five_count >= 5)
                             g_pinch.five_suppress_until = GetTickCount() + SUPPRESS_MS;
+                        /* Contact tracking for press-and-drag: a contact
+                         * frame means a finger is down; the zero-contact
+                         * frame the driver sends on lift releases a grab. */
+                        if (g_pinch.five_count >= 1)
+                            g_pinch.last_contact = GetTickCount();
+                        else if (g_drag.state != DS_IDLE)
+                            DragUp();   /* finger lifted: release the grab */
                         /* Backlog detection: if more WM_INPUTs are already
                          * queued (a slow target window is still busy inside
                          * our SetWindowPos), let ProcessFiveFingerFrame skip
@@ -1022,6 +1268,7 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                                 PM_NOREMOVE) && m.message == WM_INPUT;
                         }
                         ProcessFiveFingerFrame();
+                        DragTick();   /* drag timeouts while contact flows */
                     }
                 }
             }
@@ -1049,6 +1296,10 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             UnhookKeyboard();
             return 0;
         }
+        if ((UINT_PTR)wParam == ID_DRAG_TIMER) {
+            DragTick();   /* contact expiry releases the grab on finger lift */
+            return 0;
+        }
         break;
     case WM_DESTROY:
         RemoveTray();
@@ -1057,9 +1308,13 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
         case ID_TRAY_TOGGLE:   TogglePinch(); break;
+        case ID_TRAY_DRAG:     ToggleDrag(); break;
         case ID_TRAY_SETTINGS: OpenSettings(hwnd); break;
         case ID_TRAY_EXIT:     DestroyWindow(hwnd); break;
         }
+        return 0;
+    case WM_APP_DRAG_MOVE:
+        DragMove();
         return 0;
     }
     return DefWindowProc(hwnd, msg, wParam, lParam);
@@ -1106,13 +1361,22 @@ void WINAPI unfuckWinMain(void)
     InitTray(g_hwnd);
 
     /* The keyboard hook is mounted on demand while a pinch is active
-     * (see EnsureKeyboardHook), so it never wakes this process when idle. */
-    if (g_conf.FivePinchEnable) EnableTouchpadRawInput(1);
+     * (see EnsureKeyboardHook), so it never wakes this process when idle.
+     * The mouse hook stays resident: press-and-drag must observe every
+     * left-button press wherever it happens (its callback returns quickly
+     * when the feature is off). */
+    if (g_conf.FivePinchEnable || g_conf.DragLeftCorner)
+        EnableTouchpadRawInput(1);
+    g_mousehook = SetWindowsHookExA(WH_MOUSE_LL, LowLevelMouseProc, g_hinst, 0);
 
     while (GetMessage(&msg, NULL, 0, 0))
         DispatchMessage(&msg);
 
     UnhookKeyboard();
+    if (g_mousehook) {
+        UnhookWindowsHookEx(g_mousehook);
+        g_mousehook = NULL;
+    }
     EnableTouchpadRawInput(0);
 }
 

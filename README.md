@@ -52,6 +52,8 @@ Edit `WindowPinch.ini` in the same folder as the exe:
 | `ResizeAll` | `1` | Allow resizing non-resizable windows |
 | `IgnoreMinMaxInfo` | `0` | Ignore min/max size constraints |
 | `SnapGap` | `0` | Gap from monitor edge when snapping (px) |
+| `DragLeftCorner` | `1` | Press the touchpad button once, keep the finger in contact, then move to drag the window (0=off, 1=on) |
+| `DragThreshold` | `10` | Movement (px) before a press turns into a window drag |
 
 ### Build from source
 
@@ -87,6 +89,7 @@ WindowPinch 让您在 Windows 上对任意窗口使用五指捏合手势进行�
 
 - **五指捏合** 对光标下的窗口进行放大/缩小
 - **五指滑动** 上/下滑动同样可触发缩放
+- **按击拖动** 按击触摸板左键一次，手指保持接触并移动即可任意拖动窗口（无需按住标题栏）
 - **系统托盘图标** — 左键切换开关，右键弹出菜单
 - **可配置** 通过 `WindowPinch.ini`
 - **体积小巧** — 约 107 KB，除 Windows 本身外无运行时依赖
@@ -120,6 +123,8 @@ WindowPinch 让您在 Windows 上对任意窗口使用五指捏合手势进行�
 | `ResizeAll` | `1` | 允许缩放不可调整大小的窗口 |
 | `IgnoreMinMaxInfo` | `0` | 忽略窗口最小/最大尺寸限制 |
 | `SnapGap` | `0` | 吸附时与屏幕边缘的间隙（像素） |
+| `DragLeftCorner` | `1` | 按击触摸板左键一次（手指不离开），移动手指拖动窗口（0=关, 1=开） |
+| `DragThreshold` | `10` | 按击后移动多少像素（px）开始拖动窗口 |
 
 ### 从源码构建
 
